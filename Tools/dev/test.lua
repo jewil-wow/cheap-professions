@@ -130,6 +130,8 @@ local mockTradeSkill = { prof = nil, linked = false, recipes = {} }
 local mockCharProfs = {}
 local prints = {}
 local mockTooltip = { lines = {}, itemID = nil, shown = false }
+local mockShoppingLists = {}
+local mockConvertedTerms = {}
 
 GameTooltip = {
     SetOwner = function() mockTooltip.lines = {}; mockTooltip.itemID = nil end,
@@ -210,6 +212,33 @@ Auctionator = {
         GetAuctionPriceByItemID = function(_, id) return mockAucPrice[id] end,
         GetAuctionAgeByItemID = function(_, id) return mockAucAge[id] or 0 end,
         GetVendorPriceByItemID = function(_, id) return mockVendor[id] end,
+        ConvertToSearchString = function(callerID, term)
+            assert(type(callerID) == "string" and callerID ~= "", "ConvertToSearchString requires callerID")
+            assert(type(term) == "table" and type(term.searchString) == "string", "ConvertToSearchString requires term.searchString")
+            mockConvertedTerms[#mockConvertedTerms + 1] = CopyTable(term)
+            local q = term.isExact and ("\"" .. term.searchString .. "\"") or term.searchString
+            local qty = (term.quantity and term.quantity ~= 0) and tostring(term.quantity) or ""
+            return table.concat({
+                q, term.categoryKey or "",
+                tostring(term.minItemLevel or ""), tostring(term.maxItemLevel or ""),
+                tostring(term.minLevel or ""), tostring(term.maxLevel or ""),
+                tostring(term.minCraftedLevel or ""), tostring(term.maxCraftedLevel or ""),
+                tostring(term.minPrice and (term.minPrice / 10000) or ""),
+                tostring(term.maxPrice and (term.maxPrice / 10000) or ""),
+                tostring(term.quality or ""), tostring(term.tier or "#"),
+                tostring(term.expansion or ""), qty,
+            }, ";")
+        end,
+        CreateShoppingList = function(callerID, name, searchStrings)
+            assert(type(callerID) == "string" and callerID ~= "", "CreateShoppingList requires callerID")
+            assert(type(name) == "string" and name ~= "", "CreateShoppingList requires name")
+            assert(type(searchStrings) == "table", "CreateShoppingList requires searchStrings table")
+            mockShoppingLists[#mockShoppingLists + 1] = {
+                callerID = callerID,
+                name = name,
+                items = CopyTable(searchStrings),
+            }
+        end,
     } },
     Database = {
         GetPriceHistory = function(_, key)
@@ -243,6 +272,8 @@ local function resetEnv()
     mockCharProfs = {}
     prints = {}
     mockTooltip = { lines = {}, itemID = nil, shown = false }
+    mockShoppingLists = {}
+    mockConvertedTerms = {}
     Auctionator.SavedState = {}
     jewilUI_ProfessionLevelerDB = nil
     jewilUI_ProfessionLevelerCharDB = nil
@@ -1897,6 +1928,258 @@ test("issue #16: .toc makes jewilUI an optional dependency", function()
     ok(deps:find("Auctionator", 1, true) ~= nil, "Auctionator remains in Dependencies")
     ok(deps:find("jewilUI", 1, true) == nil, "jewilUI must not be a hard Dependency")
     ok(optDeps:find("jewilUI", 1, true) ~= nil, "jewilUI should be listed in OptionalDeps")
+end)
+
+-- =========================================================================
+-- Issue #25: Auctionator Shopping List export
+-- =========================================================================
+local function isEffectivelyShown(f)
+    while f do
+        if f.IsShown and not f:IsShown() then return false end
+        f = f._parent
+    end
+    return true
+end
+
+local function findExportButton()
+    for _, f in ipairs(frames) do
+        if f._type == "Button" and isEffectivelyShown(f) then
+            local txt = stripColor(f:GetText() or "")
+            if txt:lower():find("auctionator", 1, true) then
+                return f
+            end
+        end
+    end
+end
+
+local function parseSearchString(s)
+    local parts = {}
+    local idx = 1
+    while true do
+        local sep = s:find(";", idx, true)
+        if not sep then
+            parts[#parts + 1] = s:sub(idx)
+            break
+        end
+        parts[#parts + 1] = s:sub(idx, sep - 1)
+        idx = sep + 1
+    end
+    local raw = parts[1] or ""
+    local exact = raw:match("^\"(.*)\"$")
+    return {
+        name = exact or raw,
+        isExact = exact ~= nil,
+        quantity = tonumber(parts[14]),
+    }
+end
+
+test("issue #25: Step 3 export button pushes AH materials to an Auctionator shopping list", function()
+    seedTailoringAndAlchemyPrices()
+    -- Coarse Thread (2320) is vendor-only (10c vendorSeed < 200c AH); Linen Cloth (2589) is AH.
+    ns.UI.Show("tailoring", 1, 75)
+
+    local plan = assert(ns.UI._live.tailoring)
+    local linen = assert(findShopRow(plan, 2589), "Linen Cloth in shopping list")
+    local thread = assert(findShopRow(plan, 2320), "Coarse Thread in shopping list")
+    ok(linen.ah > 0, "Linen Cloth bought on AH")
+    eq(thread.ah, 0, "Coarse Thread is vendor-only")
+
+    local btn = assert(findExportButton(), "visible Auctionator export button should exist in Step 3")
+    eq(btn:GetText(), "Search with Auctionator", "button text matches requested label")
+    eq(btn._kind, "primary", "button uses primary (white/dark-text) style")
+    eq(btn:GetHeight(), 32, "button matches Re-plan height")
+    click(btn)
+
+    eq(#mockShoppingLists, 1, "CreateShoppingList called once")
+    local list = mockShoppingLists[1]
+    eq(list.callerID, "jewilUI_ProfessionLeveler", "callerID is addon name")
+    ok(list.name:lower():find("tailoring", 1, true) ~= nil, "list name identifies profession: " .. list.name)
+
+    local byName = {}
+    for _, s in ipairs(list.items) do
+        local p = parseSearchString(s)
+        byName[p.name] = p
+    end
+    local linenTerm = assert(byName["Linen Cloth"], "Linen Cloth should be in exported shopping list")
+    eq(linenTerm.isExact, true, "exported search term should use exact match")
+    eq(linenTerm.quantity, linen.ah, "exported quantity should match AH quantity")
+    eq(byName["Coarse Thread"], nil, "vendor-only material must not be exported to Auctionator")
+    ok(hasPrint("Created an Auctionator shopping list with required materials. Open the auctionator shopping tab to search in bulk."),
+        "prints expected chat confirmation message")
+end)
+
+test("issue #25: export uses AH-only quantity for split AH+vendor and bagged materials", function()
+    -- Tailoring 1->50 uses Bolt of Linen Cloth (2x Linen Cloth 2589).
+    -- Put 10 Linen Cloth in bags, 20 cheap on AH, and the rest from vendor.
+    mockBags[2589] = 10
+    setAH(2589, 50, 20)
+    mockVendor[2589] = 500
+    -- Coarse Thread (2320) fully covered by bags so it has ah == 0.
+    mockBags[2320] = 500
+    ns.UI.Show("tailoring", 1, 50)
+
+    local plan = assert(ns.UI._live.tailoring)
+    local linen = assert(findShopRow(plan, 2589), "Linen Cloth in shopping list")
+    ok(linen.bags > 0 and linen.ah > 0 and linen.vendor > 0, "Linen Cloth split across bags, AH, and vendor")
+
+    local btn = assert(findExportButton(), "export button should be visible when AH items exist")
+    click(btn)
+
+    eq(#mockShoppingLists, 1, "CreateShoppingList called once")
+    local byName = {}
+    for _, s in ipairs(mockShoppingLists[1].items) do
+        local p = parseSearchString(s)
+        byName[p.name] = p
+    end
+    local linenTerm = assert(byName["Linen Cloth"], "Linen Cloth exported")
+    eq(linenTerm.quantity, linen.ah, "quantity must be AH portion only, not AH+vendor or bags")
+    eq(byName["Coarse Thread"], nil, "bags-only item must not be exported")
+end)
+
+test("issue #25: export does not create an empty list when nothing is bought on the AH", function()
+    -- Everything needed for Tailoring 1->50 is in bags.
+    mockBags[2589] = 500
+    mockBags[2320] = 500
+    ns.UI.Show("tailoring", 1, 50)
+
+    local plan = assert(ns.UI._live.tailoring)
+    for _, row in ipairs(plan.shopping) do
+        eq(row.ah, 0, "no AH purchases needed")
+    end
+
+    ok(type(ns.UI.ExportShoppingList) == "function", "ns.UI.ExportShoppingList helper exists")
+    local exported = ns.UI.ExportShoppingList(plan)
+    ok(not exported, "export returns false/nil when there are no AH items")
+    eq(#mockShoppingLists, 0, "CreateShoppingList must not be called for an empty AH list")
+end)
+
+test("issue #25: export handles missing Auctionator shopping list API cleanly", function()
+    seedTailoringAndAlchemyPrices()
+    ns.UI.Show("tailoring", 1, 75)
+    local plan = assert(ns.UI._live.tailoring)
+
+    ok(type(ns.UI.ExportShoppingList) == "function", "ns.UI.ExportShoppingList helper exists")
+    local savedCreate = Auctionator.API.v1.CreateShoppingList
+    Auctionator.API.v1.CreateShoppingList = nil
+    prints = {}
+    local callOk, exported = pcall(ns.UI.ExportShoppingList, plan)
+    Auctionator.API.v1.CreateShoppingList = savedCreate
+
+    ok(callOk, "missing Auctionator API should not throw an error: " .. tostring(exported))
+    ok(not exported, "export returns false/nil when Auctionator API is unavailable")
+    ok(#prints > 0, "prints a user-facing notice when Auctionator API is unavailable")
+end)
+
+test("issue #25: export includes AH recipe books first and excludes vendor/unpriced books", function()
+    seedTailoringAndAlchemyPrices()
+    -- Case 1: Recipe: Philosopher's Stone (9303) bought on AH
+    mockVendor[9303] = nil
+    setAH(9303, 5000, 5)
+    ns.UI.Show("alchemy", 220, 275)
+
+    local btn = assert(findExportButton(), "export button visible for Alchemy plan")
+    click(btn)
+
+    eq(#mockShoppingLists, 1, "CreateShoppingList called once")
+    local list = mockShoppingLists[1]
+    eq(list.name, "Profession Leveler - Alchemy", "list name is per-profession")
+    local first = parseSearchString(list.items[1])
+    eq(first.name, "Recipe: Philosopher's Stone", "AH recipe book exported first")
+    eq(first.isExact, true, "recipe book uses exact search")
+    eq(first.quantity, 1, "recipe book quantity is 1")
+
+    -- Case 2: vendor-only recipe book is excluded
+    mockShoppingLists = {}
+    mockVendor[9303] = 4000
+    ns.UI.Replan()
+    click(assert(findExportButton()))
+    eq(#mockShoppingLists, 1, "CreateShoppingList called for remaining AH materials")
+    for _, s in ipairs(mockShoppingLists[1].items) do
+        ok(parseSearchString(s).name ~= "Recipe: Philosopher's Stone",
+            "vendor-only recipe book must not be exported")
+    end
+
+    -- Case 3: unpriced ('Not on AH') recipe book is excluded
+    mockShoppingLists = {}
+    mockVendor[9303] = nil
+    mockAucPrice[9303] = nil
+    ns.UI.Replan()
+    click(assert(findExportButton()))
+    eq(#mockShoppingLists, 1, "CreateShoppingList called for remaining AH materials")
+    for _, s in ipairs(mockShoppingLists[1].items) do
+        ok(parseSearchString(s).name ~= "Recipe: Philosopher's Stone",
+            "unpriced recipe book must not be exported")
+    end
+end)
+
+test("issue #25: Step 3 hides export button when no AH items exist and shows tooltip when visible", function()
+    -- Everything in bags => button hidden
+    mockBags[2589] = 500
+    mockBags[2320] = 500
+    ns.UI.Show("tailoring", 1, 50)
+    eq(findExportButton(), nil, "export button hidden when plan has no AH items")
+
+    -- Add an AH recipe book only (all Alchemy 220->275 mats in bags, Philosopher's Stone book on AH)
+    local items, books = allKnownItems()
+    for id in pairs(items) do
+        if not books[id] then mockBags[id] = 5000 end
+    end
+    mockBags[9149] = nil -- do not already own Philosopher's Stone
+    setAH(9303, 5000, 5)
+    ns.UI.Show("alchemy", 220, 275)
+
+    local btn = assert(findExportButton(), "export button visible when only an AH recipe book is needed")
+    local onEnter = assert(btn:GetScript("OnEnter"), "export button has OnEnter")
+    onEnter(btn)
+    ok(tooltipHasLine(mockTooltip, "Profession Leveler - Alchemy"), "tooltip names target Auctionator list")
+    click(btn)
+    eq(#mockShoppingLists, 1, "CreateShoppingList called for AH recipe book")
+    eq(#mockShoppingLists[1].items, 1, "exactly 1 item exported")
+    eq(parseSearchString(mockShoppingLists[1].items[1]).name, "Recipe: Philosopher's Stone", "book exported")
+end)
+
+test("issue #25: export clicks Auctionator Shopping tab before creating list when AH is open", function()
+    seedTailoringAndAlchemyPrices()
+    ns.UI.Show("tailoring", 1, 75)
+    local plan = assert(ns.UI._live.tailoring)
+
+    local events = {}
+    local origCreate = Auctionator.API.v1.CreateShoppingList
+    Auctionator.API.v1.CreateShoppingList = function(callerID, name, searchStrings)
+        events[#events + 1] = "create"
+        return origCreate(callerID, name, searchStrings)
+    end
+    AuctionatorTabs_Shopping = {
+        Click = function() events[#events + 1] = "tab" end,
+    }
+
+    -- AH closed: should NOT click Shopping tab
+    AuctionFrame = { IsShown = function() return false end }
+    AuctionHouseFrame = nil
+    ns.UI.ExportShoppingList(plan)
+    eq(#events, 1, "only create runs when AH is closed")
+    eq(events[1], "create", "create ran without tab click")
+
+    -- Legacy AH (AuctionFrame) open: clicks Shopping tab BEFORE CreateShoppingList
+    events = {}
+    AuctionFrame = { IsShown = function() return true end }
+    ns.UI.ExportShoppingList(plan)
+    eq(#events, 2, "tab click and create both ran when AuctionFrame is open")
+    eq(events[1], "tab", "AuctionatorTabs_Shopping:Click runs first")
+    eq(events[2], "create", "CreateShoppingList runs second")
+
+    -- Modern AH (AuctionHouseFrame) open: also clicks Shopping tab first
+    events = {}
+    AuctionFrame = nil
+    AuctionHouseFrame = { IsShown = function() return true end }
+    ns.UI.ExportShoppingList(plan)
+    eq(#events, 2, "tab click and create both ran when AuctionHouseFrame is open")
+    eq(events[1], "tab", "AuctionatorTabs_Shopping:Click runs first")
+    eq(events[2], "create", "CreateShoppingList runs second")
+
+    -- Cleanup globals
+    AuctionFrame, AuctionHouseFrame, AuctionatorTabs_Shopping = nil, nil, nil
+    Auctionator.API.v1.CreateShoppingList = origCreate
 end)
 
 -- Summary ------------------------------------------------------------------

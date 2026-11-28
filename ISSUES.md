@@ -112,7 +112,7 @@ Can be bundled into a single quick cleanup branch:
 
 ## Missing Features & UX
 
-- [ ] **#25 Auctionator Shopping List export** (`UI.lua`)
+- [x] **#25 Auctionator Shopping List export** (`UI.lua`)
   - One-click button in Step 3 to push all AH materials into an Auctionator shopping list (`Auctionator.API.v1.CreateShoppingList` / search list).
 
 - [ ] **#26 Live shopping progress tracking** (`UI.lua`)

@@ -1,5 +1,5 @@
 -- UI.lua: the planner window. Each line is a row; hover a step for the details behind its numbers.
-local _, ns = ...
+local addonName, ns = ...
 
 local UI = {}
 ns.UI = UI
@@ -79,6 +79,34 @@ local ROW_W = 590 -- width the table columns are designed for; they stretch with
 -- CONTENT_MIN design pixels at the current zoom (so zooming out allows a narrower window).
 local MIN_W, MIN_H, CONTENT_MIN = 380, 360, 500
 local function minWidth(zoom) return math.max(MIN_W, math.ceil(CONTENT_MIN * zoom) + 42) end
+
+-- Collects Auction House recipe books and materials to export to Auctionator,
+-- preserving Step 3 order (AH recipe books first, then AH materials with thin supply first).
+local function ahExportItems(plan)
+    local items, byID = {}, {}
+    local function addItem(itemID, qty)
+        if not itemID or not qty or qty <= 0 then return end
+        local existing = byID[itemID]
+        if existing then
+            existing.qty = existing.qty + qty
+        else
+            local entry = { item = itemID, qty = qty }
+            byID[itemID] = entry
+            items[#items + 1] = entry
+        end
+    end
+    for _, a in ipairs(plan and plan.acquire or {}) do
+        if a.how == "AH" and a.rec and a.rec.book then
+            addItem(a.rec.book, 1)
+        end
+    end
+    for _, row in ipairs(plan and plan.shopping or {}) do
+        if row.ah and row.ah > 0 then
+            addItem(row.item, row.ah)
+        end
+    end
+    return items
+end
 
 local function render(plan)
     local L = {}
@@ -175,6 +203,24 @@ local function render(plan)
     for _ in pairs(usedPlanned) do nPlanned = nPlanned + 1 end
     local saved = nPlanned > 0 and (GRN .. ("  (saves %s)"):format(Money(base.totals.net - t.net)) .. R) or ""
     heading("Shopping list", nil, "STEP 3")
+    local ahItems = ahExportItems(plan)
+    if #ahItems > 0 then
+        local profName = ns.PROF_NAMES[plan.prof] or tostring(plan.prof or "Plan")
+        local listName = "Profession Leveler - " .. profName
+        L[#L].button = {
+            text = "Search with Auctionator",
+            width = 216,
+            height = 32,
+            kind = "primary",
+            font = Skin.Font("Primary", "semibold", 14),
+            onClick = function() UI.ExportShoppingList(plan) end,
+            tip = function(tt)
+                tt:AddLine("Search with Auctionator")
+                tt:AddLine(("Create or replace the '%s' shopping list with %d Auction House item(s) (recipes and materials)."):format(
+                    listName, #ahItems), 1, 1, 1, true)
+            end,
+        }
+    end
     add(("Updated cost using optional recipes: %s%s|r%s"):format(WHT, Money(t.net), saved))
     add()
     -- Statement-style breakdown: costs negative, sales positive, amounts right-aligned.
@@ -528,7 +574,7 @@ local function place(b, x, y, w, h)
 end
 
 local function isBlank(line)
-    return line and not line.cols and not line.check and not line.heading and (line.text or "") == ""
+    return line and not line.cols and not line.check and not line.heading and not line.button and (line.text or "") == ""
 end
 
 local function setLines(lines)
@@ -617,7 +663,10 @@ local function setLines(lines)
         else
             row.fs:SetPoint("TOPLEFT", indent, -headTop)
         end
-        row.fs:SetWidth(rw - indent)
+        local btnW = line.button and (line.button.width or 156) or 0
+        local btnH = line.button and (line.button.height or 24) or 0
+        local btnSpace = btnW > 0 and (btnW + 12) or 0
+        row.fs:SetWidth(math.max(80, rw - indent - btnSpace))
         row.fs:SetText(line.text ~= "" and line.text or " ")
         local subH = 0
         if card and line.sub then
@@ -641,6 +690,46 @@ local function setLines(lines)
             row.check.onClick = nil
             row.check:Hide()
         end
+        local btnTop = 0
+        if line.button then
+            local kind = line.button.kind or "secondary"
+            local font = line.button.font
+            if not row.btn or row.btn._kind ~= kind or row.btn._font ~= font then
+                if row.btn then row.btn:Hide() end
+                row.btn = Skin.Button(row, "", btnW, btnH, kind, font)
+                row.btn._kind = kind
+                row.btn._font = font
+                row.btn:SetScript("OnClick", function(self)
+                    if self.onClick then self.onClick() end
+                end)
+                row.btn:HookScript("OnEnter", function(self)
+                    if not self.tip then return end
+                    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+                    self.tip(GameTooltip)
+                    GameTooltip:Show()
+                end)
+                row.btn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+            end
+            row.btn:SetSize(btnW, btnH)
+            if row.btn.box and row.btn.box.SetRadius then
+                row.btn.box:SetRadius(math.floor(btnH / 2))
+            end
+            row.btn:SetText(line.button.text or "")
+            row.btn.onClick = line.button.onClick
+            row.btn.tip = line.button.tip
+            row.btn:ClearAllPoints()
+            if line.heading then
+                btnTop = math.max(0, math.floor((overH + row.fs:GetStringHeight() - btnH) / 2))
+                row.btn:SetPoint("TOPRIGHT", 0, -btnTop)
+            else
+                row.btn:SetPoint("RIGHT", 0, 0)
+            end
+            row.btn:Show()
+        elseif row.btn then
+            row.btn.onClick = nil
+            row.btn.tip = nil
+            row.btn:Hide()
+        end
         local h
         if line.cols then
             row.fs:SetText("")
@@ -648,7 +737,8 @@ local function setLines(lines)
         elseif line.heading == "title" then
             h = row.fs:GetStringHeight() + headTop + 12
         elseif line.heading then
-            h = overH + row.fs:GetStringHeight() + subH + 14
+            h = math.max(overH + row.fs:GetStringHeight() + subH + 14,
+                btnH > 0 and (btnTop + btnH + 10) or 0)
         elseif isBlank(line) and cardEnds then
             h = 0 -- no trailing gap at the bottom of a card; the card has padding
         elseif isBlank(line) then
@@ -698,7 +788,10 @@ local function setLines(lines)
         y = y + h
     end
     closeCard()
-    for i = #lines + 1, #rows do rows[i]:Hide() end
+    for i = #lines + 1, #rows do
+        rows[i]:Hide()
+        if rows[i].btn then rows[i].btn:Hide() end
+    end
     for i = nCards + 1, #cardBoxes do cardBoxes[i]:Hide() end
     for i = nTables + 1, #tableBoxes do tableBoxes[i]:Hide() end
     content:SetHeight(y + 10)
@@ -723,6 +816,50 @@ function UI.SearchItem(itemID)
         bar.SearchBox:SetText(name or Name(itemID))
         if bar.StartSearch then bar:StartSearch() end
     end
+end
+
+-- Export all Auction House recipes and materials from a plan into a saved per-profession
+-- Auctionator shopping list. When the AH is open, switches to Auctionator's Shopping tab
+-- first so Auctionator expands (and auto-searches if enabled) the list right away.
+function UI.ExportShoppingList(plan)
+    if not plan then return false end
+    local api = Auctionator and Auctionator.API and Auctionator.API.v1
+    if not (api and api.CreateShoppingList and api.ConvertToSearchString) then
+        ns.Print("Auctionator shopping list API is not available.")
+        return false
+    end
+    local items = ahExportItems(plan)
+    if #items == 0 then
+        ns.Print("No Auction House items to export.")
+        return false
+    end
+    local searchStrings = {}
+    for _, entry in ipairs(items) do
+        local okConv, str = pcall(api.ConvertToSearchString, addonName, {
+            searchString = Name(entry.item),
+            isExact = true,
+            quantity = entry.qty,
+        })
+        if not okConv then
+            ns.Print("Could not format Auctionator search term:", tostring(str))
+            return false
+        end
+        searchStrings[#searchStrings + 1] = str
+    end
+    local profName = ns.PROF_NAMES[plan.prof] or tostring(plan.prof or "Plan")
+    local listName = "Profession Leveler - " .. profName
+    local ahOpen = (AuctionHouseFrame and AuctionHouseFrame:IsShown())
+        or (AuctionFrame and AuctionFrame:IsShown())
+    if ahOpen and AuctionatorTabs_Shopping and AuctionatorTabs_Shopping.Click then
+        pcall(AuctionatorTabs_Shopping.Click, AuctionatorTabs_Shopping)
+    end
+    local okCreate, err = pcall(api.CreateShoppingList, addonName, listName, searchStrings)
+    if not okCreate then
+        ns.Print("Could not create Auctionator shopping list:", tostring(err))
+        return false
+    end
+    ns.Print("Created an Auctionator shopping list with required materials. Open the auctionator shopping tab to search in bulk.")
+    return true, listName, #searchStrings
 end
 
 local live = {} -- prof -> plan (with recipe tables), for this session
