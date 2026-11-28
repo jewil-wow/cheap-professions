@@ -123,6 +123,7 @@ function Scan.Trainer()
     if not (GetNumTrainerServices and GetTrainerServiceSkillReq) then return end
     local n = GetNumTrainerServices() or 0
     local updated = 0
+    local touched = {}
     for i = 1, n do
         local name = GetTrainerServiceInfo(i)
         local skillName, skillRank = GetTrainerServiceSkillReq(i)
@@ -139,6 +140,7 @@ function Scan.Trainer()
                         cost = cost,
                     }
                 end
+                touched[prof] = true
                 updated = updated + 1
             end
         end
@@ -147,7 +149,7 @@ function Scan.Trainer()
         lastTrainerCount = updated
         ns.Print(("Recorded %d trainer recipes (learn levels and costs)."):format(updated))
         if ns.UI then
-            for prof in pairs(ns.db.trainer) do ns.UI.MarkStale(prof, "New trainer data was recorded.") end
+            for prof in pairs(touched) do ns.UI.MarkStale(prof, "New trainer data was recorded.") end
         end
     end
 end

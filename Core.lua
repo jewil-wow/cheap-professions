@@ -239,21 +239,27 @@ SlashCmdList.JEWILUI_PROFESSIONLEVELER = function(msg)
         if sub == "list" or sub == "" then
             ns.Print("Valued at AH price:")
             for id in pairs(ns.db.ahSell) do ns.Print("  ", ns.Prices.ItemName(id), "(" .. id .. ")") end
-        else
+        elseif sub == "add" or sub == "remove" then
+            if arg == "" then return ns.Print("Usage: /cp ahsell add|remove <item link, id or name>") end
             local id = itemFromArg(arg)
             if not id then return ns.Print("Unknown item:", arg) end
             ns.db.ahSell[id] = (sub == "add") or nil
             ns.Print(sub == "add" and "Added" or "Removed", ns.Prices.ItemName(id))
             ns.UI.SettingsChanged()
+        else
+            ns.Print("Usage: /cp ahsell list | /cp ahsell add|remove <item link, id or name>")
         end
     elseif cmd == "opt" then
         local name, val = rest:match("^(%S+)%s+(%S+)$")
         local map = { bags = "useBags", books = "includeBooks", rep = "includeRep", green = "avoidGreen" }
-        if not (name and map[name:lower()]) then return ns.Print("Usage: /cp opt bags|books|rep|green on|off") end
-        local on = val:lower() == "on"
+        local v = val and val:lower()
+        if not (name and map[name:lower()] and (v == "on" or v == "off")) then
+            return ns.Print("Usage: /cp opt bags|books|rep|green on|off")
+        end
+        local on = v == "on"
         if name:lower() == "green" then on = not on end -- "green on" = allow green crafts
         ns.db.opts[map[name:lower()]] = on
-        ns.Print(name, "=", val)
+        ns.Print(name, "=", v)
         ns.UI.SettingsChanged()
     else
         local prof = ns.ProfKey(cmd)

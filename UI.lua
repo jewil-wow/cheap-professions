@@ -242,6 +242,7 @@ local function render(plan)
                 { price, R3, RW3, "RIGHT", true },
             }, nil, true)
             L[#L].item = a.rec.book
+            L[#L].ahSearch = (a.how == "AH")
         end
         add()
     end
@@ -280,6 +281,7 @@ local function render(plan)
             { (seed and "~" or "") .. Money(unit), C3, CW3, "RIGHT" }, { Money(total), C4, CW4, "RIGHT" },
         }, nil, true)
         L[#L].item = row.item
+        L[#L].ahSearch = (row.ah > 0)
     end
     addCols({
         { WHT .. "Total" .. R, C1, CW1, "LEFT" }, { "", C2, CW2, "RIGHT" },
@@ -467,14 +469,16 @@ local function getRow(i)
     row.sub:SetJustifyH("LEFT")
     row.sub:SetTextColor(Skin.DIM[1], Skin.DIM[2], Skin.DIM[3])
     row:SetScript("OnClick", function(self)
-        if self.item and IsShiftKeyDown() then UI.SearchItem(self.item) end
+        if self.item and self.ahSearch and IsShiftKeyDown() then UI.SearchItem(self.item) end
     end)
     row:SetScript("OnEnter", function(self)
         if self.item and not self.tip then
             self.hl:Show()
             GameTooltip:SetOwner(self, "ANCHOR_CURSOR_RIGHT")
             if GameTooltip.SetItemByID then GameTooltip:SetItemByID(self.item) else GameTooltip:AddLine(Name(self.item)) end
-            GameTooltip:AddLine("Shift-click to search the AH", 0.4, 0.8, 1)
+            if self.ahSearch then
+                GameTooltip:AddLine("Shift-click to search the AH", 0.4, 0.8, 1)
+            end
             GameTooltip:Show()
             return
         end
@@ -628,6 +632,7 @@ local function setLines(lines)
         end
         row.tip = line.tip
         row.item = line.item
+        row.ahSearch = line.ahSearch
         if line.check then
             row.check:SetChecked(line.check.checked)
             row.check.onClick = line.check.onClick
@@ -682,7 +687,7 @@ local function setLines(lines)
                 place(box(tableBoxes, nTables, Skin.CARD, Skin.EDGE, 8, -6), x, tableTop, right, y + h - tableTop)
             end
             row.hl:SetPoint("TOPLEFT", 1, prevGrid and 0 or -1)
-            row.hl:SetPoint("BOTTOMRIGHT", row, "BOTTOMLEFT", right - 1, nextGrid and 1 or 1)
+            row.hl:SetPoint("BOTTOMRIGHT", row, "BOTTOMLEFT", right - 1, 1)
         else
             row.hl:SetAllPoints()
         end
@@ -826,7 +831,7 @@ local function build()
     green:SetScript("OnShow", function(self) self:SetChecked(ns.db.opts.avoidGreen) end)
     green:SetScript("OnClick", function(self)
         ns.db.opts.avoidGreen = self:GetChecked() and true or false
-        UI.Replan()
+        UI.SettingsChanged()
     end)
     green:SetChecked(ns.db.opts.avoidGreen)
 

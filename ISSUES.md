@@ -69,12 +69,12 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
 
 Can be bundled into a single quick cleanup branch:
 
-- [ ] **#11 Toggling `Avoid green` in UI should call `UI.SettingsChanged()`** (`UI.lua`) so other professions' saved plans are marked stale.
-- [ ] **#12 `Scan.Trainer()` marks all professions stale** (`Scan.lua`) instead of only the profession(s) actually updated during that trainer visit.
-- [ ] **#13 Validate slash command arguments** (`Core.lua`) — `/cp ahsell <typo>` shouldn't silently remove items; `/cp opt <name> <val>` should require `on` or `off`.
-- [ ] **#14 Hover tooltip `"Shift-click to search the AH"` shown on soulbound tools & vendor-only items** (`UI.lua`) — omit the AH search hint when the item isn't buyable on the AH.
-- [ ] **#15 Dead ternary `nextGrid and 1 or 1`** (`UI.lua:712`) — verify intended bottom border inset on table row hover highlight.
-- [ ] **#16 Optional `jewilUI` dependency** (`jewilUI_ProfessionLeveler.toc`) — `jewilUI` is only used for `IconTexture`; consider `OptionalDeps: jewilUI` so the addon can also run standalone.
+- [x] **#11 Toggling `Avoid green` in UI should call `UI.SettingsChanged()`** (`UI.lua`) so other professions' saved plans are marked stale.
+- [x] **#12 `Scan.Trainer()` marks all professions stale** (`Scan.lua`) instead of only the profession(s) actually updated during that trainer visit.
+- [x] **#13 Validate slash command arguments** (`Core.lua`) — `/cp ahsell <typo>` shouldn't silently remove items; `/cp opt <name> <val>` should require `on` or `off`.
+- [x] **#14 Hover tooltip `"Shift-click to search the AH"` shown on soulbound tools & vendor-only items** (`UI.lua`) — omit the AH search hint when the item isn't buyable on the AH.
+- [x] **#15 Dead ternary `nextGrid and 1 or 1`** (`UI.lua:712`) — verify intended bottom border inset on table row hover highlight.
+- [x] **#16 Optional `jewilUI` dependency** (`jewilUI_ProfessionLeveler.toc`) — `jewilUI` is only used for `IconTexture`; consider `OptionalDeps: jewilUI` so the addon can also run standalone.
 
 ---
 

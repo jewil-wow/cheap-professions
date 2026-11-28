@@ -5,7 +5,8 @@
 ## Notes: Cheapest profession levelling plan using Auctionator prices.
 ## Author: Jewil
 ## Version: 0.1.0
-## Dependencies: jewilUI, Auctionator
+## Dependencies: Auctionator
+## OptionalDeps: jewilUI
 ## SavedVariables: jewilUI_ProfessionLevelerDB
 ## SavedVariablesPerCharacter: jewilUI_ProfessionLevelerCharDB
 

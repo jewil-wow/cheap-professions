@@ -129,6 +129,16 @@ local mockTrainerServices = {}
 local mockTradeSkill = { prof = nil, linked = false, recipes = {} }
 local mockCharProfs = {}
 local prints = {}
+local mockTooltip = { lines = {}, itemID = nil, shown = false }
+
+GameTooltip = {
+    SetOwner = function() mockTooltip.lines = {}; mockTooltip.itemID = nil end,
+    SetItemByID = function(_, id) mockTooltip.itemID = id end,
+    AddLine = function(_, text) mockTooltip.lines[#mockTooltip.lines + 1] = tostring(text) end,
+    AddDoubleLine = function(_, l, r) mockTooltip.lines[#mockTooltip.lines + 1] = tostring(l) .. " | " .. tostring(r) end,
+    Show = function() mockTooltip.shown = true end,
+    Hide = function() mockTooltip.shown = false end,
+}
 
 function time() return fakeNow end
 
@@ -232,6 +242,7 @@ local function resetEnv()
     mockTradeSkill = { prof = nil, linked = false, recipes = {} }
     mockCharProfs = {}
     prints = {}
+    mockTooltip = { lines = {}, itemID = nil, shown = false }
     Auctionator.SavedState = {}
     jewilUI_ProfessionLevelerDB = nil
     jewilUI_ProfessionLevelerCharDB = nil
@@ -1634,6 +1645,258 @@ test("issue #8: custom Start skill updates when re-typed and survives window tog
     ns.UI.Toggle()
     click(w.replan)
     eq(ns.UI._live.tailoring.start, 200, "Re-plan after hide/reopen still keeps custom start 200")
+end)
+
+-- =========================================================================
+-- Issues #11-#16 (Small Polish Batch)
+-- =========================================================================
+
+local function findAvoidGreenCheck()
+    for _, f in ipairs(frames) do
+        if f._type == "CheckButton" and f._parent and f._parent._name == "jewilUI_ProfessionLevelerFrame" then
+            return f
+        end
+    end
+end
+
+local function visibleRowTexts()
+    local out = {}
+    for _, f in ipairs(frames) do
+        if f._type == "Button" and f._shown and f.fs then
+            local txt = stripColor(f.fs:GetText())
+            if txt ~= "" and txt ~= " " then out[#out + 1] = txt end
+        end
+    end
+    return out
+end
+
+local function hasVisibleText(needle)
+    for _, txt in ipairs(visibleRowTexts()) do
+        if txt:find(needle, 1, true) then return true end
+    end
+    return false
+end
+
+local function hasPrint(needle)
+    for _, p in ipairs(prints) do
+        if stripColor(p):find(needle, 1, true) then return true end
+    end
+    return false
+end
+
+local function findItemRow(itemID)
+    for _, f in ipairs(frames) do
+        if f._type == "Button" and f._shown and f.item == itemID then
+            return f
+        end
+    end
+    error("visible row not found for item " .. tostring(itemID))
+end
+
+local function hoverItemRow(itemID)
+    local found = findItemRow(itemID)
+    mockTooltip = { lines = {}, itemID = nil, shown = false }
+    local onEnter = assert(found:GetScript("OnEnter"), "row OnEnter missing")
+    onEnter(found)
+    return mockTooltip
+end
+
+local function shiftClickItemRow(itemID)
+    local found = findItemRow(itemID)
+    local searched
+    local origSearch = ns.UI.SearchItem
+    local origShift = IsShiftKeyDown
+    ns.UI.SearchItem = function(id) searched = id end
+    IsShiftKeyDown = function() return true end
+    local okCall, err = pcall(function() click(found) end)
+    ns.UI.SearchItem = origSearch
+    IsShiftKeyDown = origShift
+    if not okCall then error(err) end
+    return searched
+end
+
+local function tooltipHasLine(tt, needle)
+    for _, line in ipairs(tt.lines) do
+        if stripColor(line):find(needle, 1, true) then return true end
+    end
+    return false
+end
+
+test("issue #11: toggling Avoid green in UI marks other professions' saved plans stale", function()
+    seedTailoringAndAlchemyPrices()
+    ns.UI.Show("alchemy")
+    ns.UI.Show("tailoring")
+
+    local w = uiWidgets()
+    local green = assert(findAvoidGreenCheck(), "Avoid green checkbox not found")
+    eq(ns.db.opts.avoidGreen, true, "avoidGreen starts true")
+
+    green:SetChecked(false)
+    click(green)
+    eq(ns.db.opts.avoidGreen, false, "avoidGreen toggled to false")
+
+    -- Switching to Alchemy should show the stale-settings notice on its saved plan
+    click(assert(w.tabs["Alchemy"], "Alchemy tab not found"))
+    ok(hasVisibleText("Settings changed since this plan was made."),
+        "Alchemy saved plan should be marked stale after toggling Avoid green on Tailoring")
+end)
+
+test("issue #12: Scan.Trainer only marks professions updated in that trainer visit stale", function()
+    seedTailoringAndAlchemyPrices()
+
+    -- Build fresh plans for both Alchemy and Tailoring, with pre-existing Alchemy trainer data
+    ns.db.trainer.alchemy = { ["s:2329"] = { skill = 1, cost = 10 } }
+    ns.UI.Show("alchemy")
+    ns.UI.Show("tailoring")
+
+    -- Visit a Tailoring trainer only
+    mockTrainerServices = {
+        { name = "Bolt of Linen Cloth", skill = "Tailoring", rank = 1, cost = 50 },
+    }
+    onEvent(frames[1], "TRAINER_SHOW")
+
+    ok(hasVisibleText("New trainer data was recorded."),
+        "Tailoring plan should be marked stale after scanning a Tailoring trainer")
+
+    local w = uiWidgets()
+    click(assert(w.tabs["Alchemy"], "Alchemy tab not found"))
+    ok(not hasVisibleText("New trainer data was recorded."),
+        "Alchemy plan should NOT be marked stale when only Tailoring trainer data was scanned")
+end)
+
+test("issue #13: /cp ahsell rejects unknown subcommands without removing items", function()
+    seedTailoringAndAlchemyPrices()
+    ns.UI.Show("alchemy")
+    ns.UI.Show("tailoring")
+
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("ahsell add 2996")
+    eq(ns.db.ahSell[2996], true, "2996 added to ahSell")
+
+    -- Replan Alchemy so we can also confirm invalid commands don't mark plans stale
+    local w = uiWidgets()
+    click(assert(w.tabs["Alchemy"], "Alchemy tab not found"))
+    click(w.replan)
+    click(assert(w.tabs["Tailoring"], "Tailoring tab not found"))
+
+    prints = {}
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("ahsell ad 2996")
+    eq(ns.db.ahSell[2996], true, "typo 'ad' must not remove 2996 from ahSell")
+    ok(not hasPrint("Removed"), "typo 'ad' must not print Removed")
+
+    prints = {}
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("ahsell bogus 2996")
+    eq(ns.db.ahSell[2996], true, "unknown subcommand must not remove 2996 from ahSell")
+    ok(not hasPrint("Removed"), "unknown subcommand must not print Removed")
+
+    -- Invalid subcommands should not have marked other saved plans stale
+    click(assert(w.tabs["Alchemy"], "Alchemy tab not found"))
+    ok(not hasVisibleText("Settings changed since this plan was made."),
+        "invalid ahsell subcommand should not mark other plans stale")
+
+    -- Valid remove still works
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("ahsell remove 2996")
+    eq(ns.db.ahSell[2996], nil, "valid 'remove' removes 2996 from ahSell")
+end)
+
+test("issue #13: /cp opt requires on or off and ignores invalid values", function()
+    eq(ns.db.opts.useBags, true, "useBags defaults to true")
+    eq(ns.db.opts.avoidGreen, true, "avoidGreen defaults to true")
+
+    prints = {}
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("opt bags yes")
+    eq(ns.db.opts.useBags, true, "'opt bags yes' must not flip useBags to false")
+    ok(hasPrint("Usage:"), "'opt bags yes' should print usage")
+
+    prints = {}
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("opt bags 1")
+    eq(ns.db.opts.useBags, true, "'opt bags 1' must not flip useBags to false")
+
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("opt green on")
+    eq(ns.db.opts.avoidGreen, false, "'opt green on' sets avoidGreen false")
+
+    prints = {}
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("opt green maybe")
+    eq(ns.db.opts.avoidGreen, false, "'opt green maybe' must not flip avoidGreen to true")
+    ok(hasPrint("Usage:"), "'opt green maybe' should print usage")
+
+    -- Case-insensitive on/off still works
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("opt bags OFF")
+    eq(ns.db.opts.useBags, false, "'opt bags OFF' works")
+    SlashCmdList.JEWILUI_PROFESSIONLEVELER("opt bags ON")
+    eq(ns.db.opts.useBags, true, "'opt bags ON' works")
+end)
+
+test("issue #14: Materials tooltip omits AH search hint for vendor-only items", function()
+    seedTailoringAndAlchemyPrices()
+    -- Coarse Thread (2320) has vendorSeed = 10c (< 200c AH), so it is vendor-only.
+    -- Linen Cloth (2589) is bought on AH.
+    ns.UI.Show("tailoring", 1, 75)
+
+    local plan = assert(ns.UI._live.tailoring)
+    local linen = assert(findShopRow(plan, 2589), "Linen Cloth in shopping list")
+    local thread = assert(findShopRow(plan, 2320), "Coarse Thread in shopping list")
+    ok(linen.ah > 0, "Linen Cloth bought on AH")
+    eq(thread.ah, 0, "Coarse Thread not bought on AH")
+    ok(thread.vendor > 0, "Coarse Thread bought from vendor")
+
+    local ttLinen = hoverItemRow(2589)
+    eq(ttLinen.itemID, 2589, "Linen Cloth tooltip shows item")
+    ok(tooltipHasLine(ttLinen, "Shift-click to search the AH"),
+        "AH material should show Shift-click AH search hint")
+
+    local ttThread = hoverItemRow(2320)
+    eq(ttThread.itemID, 2320, "Coarse Thread tooltip still shows item")
+    ok(not tooltipHasLine(ttThread, "Shift-click to search the AH"),
+        "vendor-only material should omit Shift-click AH search hint")
+
+    eq(shiftClickItemRow(2589), 2589, "Shift-clicking AH material searches AH")
+    eq(shiftClickItemRow(2320), nil, "Shift-clicking vendor-only material does not search AH")
+end)
+
+test("issue #14: Recipes tooltip omits AH search hint for vendor and unpriced books", function()
+    seedTailoringAndAlchemyPrices()
+    -- Philosopher's Stone recipe book (9303) is required for Alchemy 220->275.
+    -- Case 1: unpriced ("Not on AH")
+    mockAucPrice[9303] = nil
+    mockVendor[9303] = nil
+    ns.UI.Show("alchemy", 220, 275)
+    local ttUnpriced = hoverItemRow(9303)
+    eq(ttUnpriced.itemID, 9303, "unpriced book still shows item tooltip")
+    ok(not tooltipHasLine(ttUnpriced, "Shift-click to search the AH"),
+        "unpriced ('Not on AH') recipe book should omit Shift-click AH search hint")
+    eq(shiftClickItemRow(9303), nil, "Shift-clicking unpriced book does not search AH")
+
+    -- Case 2: vendor-only recipe book
+    mockVendor[9303] = 8000
+    ns.UI.Replan()
+    local ttVendor = hoverItemRow(9303)
+    eq(ttVendor.itemID, 9303, "vendor book still shows item tooltip")
+    ok(not tooltipHasLine(ttVendor, "Shift-click to search the AH"),
+        "vendor recipe book should omit Shift-click AH search hint")
+    eq(shiftClickItemRow(9303), nil, "Shift-clicking vendor book does not search AH")
+
+    -- Case 3: AH recipe book
+    mockVendor[9303] = nil
+    setAH(9303, 5000, 5)
+    ns.UI.Replan()
+    local ttAH = hoverItemRow(9303)
+    eq(ttAH.itemID, 9303, "AH book shows item tooltip")
+    ok(tooltipHasLine(ttAH, "Shift-click to search the AH"),
+        "AH recipe book should show Shift-click AH search hint")
+    eq(shiftClickItemRow(9303), 9303, "Shift-clicking AH book searches AH")
+end)
+
+test("issue #16: .toc makes jewilUI an optional dependency", function()
+    local f = assert(io.open(root .. "jewilUI_ProfessionLeveler.toc", "r"), "cannot open .toc")
+    local content = f:read("*a")
+    f:close()
+
+    local deps = content:match("##%s*Dependencies:%s*([^\r\n]+)") or ""
+    local optDeps = content:match("##%s*OptionalDeps:%s*([^\r\n]+)") or ""
+
+    ok(deps:find("Auctionator", 1, true) ~= nil, "Auctionator remains in Dependencies")
+    ok(deps:find("jewilUI", 1, true) == nil, "jewilUI must not be a hard Dependency")
+    ok(optDeps:find("jewilUI", 1, true) ~= nil, "jewilUI should be listed in OptionalDeps")
 end)
 
 -- Summary ------------------------------------------------------------------
