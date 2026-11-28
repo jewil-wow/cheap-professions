@@ -403,8 +403,11 @@ local function render(plan)
         if st.rec.i and not st.tool then lastMaker[st.rec.i] = row end
     end
 
+    local _, maxRank = ns.CharSkill(plan.prof)
     local capIdx = 1
-    while RANK_CAPS[capIdx] and RANK_CAPS[capIdx] <= plan.start do capIdx = capIdx + 1 end
+    while RANK_CAPS[capIdx] and (RANK_CAPS[capIdx] <= plan.start or (maxRank and RANK_CAPS[capIdx] < maxRank)) do
+        capIdx = capIdx + 1
+    end
     for _, row in ipairs(rows) do
         local st = row.st
         if st then
@@ -1297,8 +1300,9 @@ function UI.MarkStale(prof, reason)
     UI.Refresh()
 end
 
--- Redraw only (e.g. item names finished loading).
+-- Redraw only (e.g. item names finished loading, or character trained a new profession rank).
 UI.RefreshSoon = ns.Debounce(0.5, function() UI.Refresh() end)
+ns.On("SKILL_LINES_CHANGED", UI.RefreshSoon)
 
 function UI.Show(prof, start, target)
     if not frame then build() end

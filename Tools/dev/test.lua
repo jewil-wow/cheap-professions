@@ -2279,6 +2279,101 @@ test("issue #9: Scan.Trainer falls back to unambiguous item link for unaliased t
     eq(ns.db.trainer.alchemy[ns.RecipeKey(lifeToEarth)], nil, "ambiguous item link did not guess Life->Earth")
 end)
 
+local function rankCapBanners(lines)
+    local caps = {}
+    for _, l in ipairs(lines) do
+        if l.cols then
+            for _, c in ipairs(l.cols) do
+                local text = stripColor(c[1])
+                local cap = text:match("Train the next rank.- before (%d+)")
+                if cap then caps[#caps + 1] = tonumber(cap) end
+            end
+        end
+    end
+    return caps
+end
+
+local function eqList(got, want, msg)
+    eq(#got, #want, (msg or "list") .. " count")
+    for i = 1, #want do
+        eq(got[i], want[i], (msg or "list") .. "[" .. i .. "]")
+    end
+end
+
+test("issue #10: planning 125->225 with maxRank 225 omits the 150 rank cap banner", function()
+    seedTailoringAndAlchemyPrices()
+    mockCharProfs = { { name = "Tailoring", rank = 125, maxRank = 225, line = 197 } }
+
+    local plan = assert(ns.UI.Compute("tailoring", 125, 225))
+    eqList(rankCapBanners(ns.UI.Render(plan)), {}, "125->225 with maxRank 225 has no rank banners")
+
+    local frozen = ns.UI._freeze(plan, "tailoring")
+    local thawed = ns.UI._thaw(frozen, ns.UI._byKey("tailoring"))
+    eqList(rankCapBanners(ns.UI.Render(thawed)), {}, "thawed 125->225 plan still omits 150 banner")
+end)
+
+test("issue #10: planning 125->300 with maxRank 225 omits 150 banner but keeps 225 banner", function()
+    seedTailoringAndAlchemyPrices()
+    mockCharProfs = { { name = "Tailoring", rank = 125, maxRank = 225, line = 197 } }
+
+    local plan = assert(ns.UI.Compute("tailoring", 125, 300))
+    eqList(rankCapBanners(ns.UI.Render(plan)), { 225 }, "125->300 with maxRank 225 shows only 225 banner")
+end)
+
+test("issue #10: Journeyman (50/150) skips 75 banner and Artisan (200/300) skips 225 banner", function()
+    seedTailoringAndAlchemyPrices()
+
+    mockCharProfs = { { name = "Tailoring", rank = 50, maxRank = 150, line = 197 } }
+    local plan1 = assert(ns.UI.Compute("tailoring", 50, 225))
+    eqList(rankCapBanners(ns.UI.Render(plan1)), { 150 }, "50->225 with maxRank 150 shows only 150 banner")
+
+    mockCharProfs = { { name = "Tailoring", rank = 200, maxRank = 300, line = 197 } }
+    local plan2 = assert(ns.UI.Compute("tailoring", 200, 300))
+    eqList(rankCapBanners(ns.UI.Render(plan2)), {}, "200->300 with maxRank 300 has no rank banners")
+end)
+
+test("issue #10: Apprentice (1/75) and unlearned profession still show all rank cap banners", function()
+    seedTailoringAndAlchemyPrices()
+
+    mockCharProfs = { { name = "Tailoring", rank = 1, maxRank = 75, line = 197 } }
+    local plan1 = assert(ns.UI.Compute("tailoring", 1, 300))
+    eqList(rankCapBanners(ns.UI.Render(plan1)), { 75, 150, 225 }, "1->300 with maxRank 75 shows all 3 banners")
+
+    mockCharProfs = {}
+    local plan2 = assert(ns.UI.Compute("tailoring", 1, 300))
+    eqList(rankCapBanners(ns.UI.Render(plan2)), { 75, 150, 225 }, "1->300 unlearned shows all 3 banners")
+end)
+
+local function visibleRankBanners()
+    local caps = {}
+    for _, f in ipairs(frames) do
+        if f._shown and f.cols then
+            for _, fs in ipairs(f.cols) do
+                if fs._shown then
+                    local cap = stripColor(fs:GetText()):match("Train the next rank.- before (%d+)")
+                    if cap then caps[#caps + 1] = tonumber(cap) end
+                end
+            end
+        end
+    end
+    return caps
+end
+
+test("issue #10: training a higher rank hides obsolete rank banner on live refresh without replanning", function()
+    seedTailoringAndAlchemyPrices()
+    mockCharProfs = { { name = "Tailoring", rank = 125, maxRank = 150, line = 197 } }
+
+    ns.UI.Show("tailoring", 125, 225)
+    local plan = assert(ns.UI._live.tailoring, "live plan created")
+    eqList(visibleRankBanners(), { 150 }, "125/150 displays 150 banner in window before training Expert")
+
+    -- Character trains Expert (maxRank -> 225); SKILL_LINES_CHANGED refreshes the window without rebuilding plan
+    mockCharProfs[1].maxRank = 225
+    onEvent(frames[1], "SKILL_LINES_CHANGED")
+    eq(ns.UI._live.tailoring, plan, "SKILL_LINES_CHANGED keeps existing plan instance")
+    eqList(visibleRankBanners(), {}, "150 banner disappears from window once maxRank is 225")
+end)
+
 -- Summary ------------------------------------------------------------------
 local elapsed = os.clock() * 1000
 realPrint(("\n%d passed, %d failed%s (%.0f ms)"):format(

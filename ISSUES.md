@@ -58,7 +58,7 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
   - Emit the alias map into `Data/TrainerData.lua` and consult it in `Scan.Trainer()`.
   - **Done when:** `Scan.Trainer()` matches aliased trainer names cleanly in unit tests.
 
-- [ ] **#10 Rank cap banners ignore character's current `maxRank`** (`UI.lua`)
+- [x] **#10 Rank cap banners ignore character's current `maxRank`** (`UI.lua`)
   - `RANK_CAPS = { 75, 150, 225 }` prompts *"Train the next rank before 150"* even if the character already trained Expert (`maxRank == 225`) at skill 125.
   - Check `select(2, ns.CharSkill(plan.prof))` (stored on the plan) and skip rank banners already below/at `maxRank`.
   - **Done when:** Planning `125 -> 225` with `maxRank == 225` omits the 150 banner.
