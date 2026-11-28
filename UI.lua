@@ -49,8 +49,12 @@ local function stepTip(st)
             if m.stock > 1e-6 then parts[#parts + 1] = cnt(m.stock) .. " from earlier steps (free)" end
             if m.bags > 1e-6 then parts[#parts + 1] = cnt(m.bags) .. " bags (free)" end
             if m.ah > 1e-6 then
-                local p = m.ahPrice
-                parts[#parts + 1] = ("%s AH @ %s"):format(cnt(m.ah), p and Money(p) or "?")
+                if m.ahPriceMin and m.ahPriceMax and m.ahPriceMax > m.ahPriceMin then
+                    parts[#parts + 1] = ("%s AH @ %s-%s"):format(cnt(m.ah), Money(m.ahPriceMin), Money(m.ahPriceMax))
+                else
+                    local p = m.ahPriceMin or m.ahPrice
+                    parts[#parts + 1] = ("%s AH @ %s"):format(cnt(m.ah), p and Money(p) or "?")
+                end
             end
             if m.vendor > 1e-6 then
                 local p, seed = m.vendorPrice, m.seed
@@ -108,6 +112,35 @@ local function ahExportItems(plan)
     return items
 end
 
+-- True when Auctionator is on ModernAH with its replicate ("alternate slower")
+-- scan mode turned off — meaning Full Scans only record lowest price, not order-book tiers.
+local function needsReplicateScan()
+    local auc = _G.Auctionator
+    if not (auc and auc.Config and auc.Config.Get and auc.Config.Options) then return false end
+    if auc.Constants and auc.Constants.IsLegacyAH then return false end
+    local opt = auc.Config.Options.REPLICATE_SCAN
+    if not opt then return false end
+    local ok, val = pcall(auc.Config.Get, opt)
+    return ok and not val
+end
+
+function UI.EnableReplicateScan()
+    local auc = _G.Auctionator
+    local opt = auc and auc.Config and auc.Config.Options and auc.Config.Options.REPLICATE_SCAN
+    if not (opt and auc.Config.Set) then
+        ns.Print("Could not update Auctionator settings automatically. Enable 'Use alternate slower scan mode by default' under Auctionator > Advanced.")
+        return false
+    end
+    local ok = pcall(auc.Config.Set, opt, true)
+    if not ok then
+        ns.Print("Could not update Auctionator settings automatically. Enable 'Use alternate slower scan mode by default' under Auctionator > Advanced.")
+        return false
+    end
+    ns.Print("Enabled Auctionator's alternate scan mode for full order-book depth. Run a Full Scan at the AH, then Re-plan.")
+    if UI.Refresh then UI.Refresh() end
+    return true
+end
+
 local function render(plan)
     local L = {}
     local function add(s, tip, check) L[#L + 1] = { text = s or "", tip = tip, check = check } end
@@ -154,6 +187,24 @@ local function render(plan)
     heading(("%s%s|r  %s%d -> %d|r"):format(WHT, ns.PROF_NAMES[plan.prof], GRY, plan.start, plan.target), "title")
     heading("Scan the auction house", nil, "STEP 1", "Run a full scan with Auctionator, then press Re-plan in the top right.")
     add(("Using your latest scan, it will cost about %s%s|r to level."):format(WHT, Money(base.totals.net)))
+    if needsReplicateScan() then
+        add()
+        add(ORA .. "You have Auctionator's fast scan mode enabled. Fast scans are less accurate because they only record the price of the cheapest item listed. You should enable slow scan mode before scanning for more accurate prices." .. R)
+        if _G.Auctionator and _G.Auctionator.Config and _G.Auctionator.Config.Set then
+            L[#L].button = {
+                text = "Enable slow scans",
+                width = 176,
+                height = 32,
+                kind = "primary",
+                font = Skin.Font("Primary", "semibold", 14),
+                onClick = function() UI.EnableReplicateScan() end,
+                tip = function(tt)
+                    tt:AddLine("Enable slow scans")
+                    tt:AddLine("Turns on Auctionator's 'Use alternate slower scan mode by default' setting (Auctionator > Advanced) so Full Scans capture all auction price tiers.", 1, 1, 1, true)
+                end,
+            }
+        end
+    end
     add()
     heading("Optional recipes", nil, "STEP 2")
     if #lookFor == 0 then
@@ -297,8 +348,8 @@ local function render(plan)
     add(GRY .. "If the total cost you see on the AH is much different than this table, rescan the AH, then press Re-plan in the top right." .. R)
     add(GRY .. "Shift-click an item with the AH open to search for it." .. R)
     add()
-    local C1, C2, C3, C4 = 0, 290, 380, 485
-    local CW1, CW2, CW3, CW4 = 290, 90, 105, 105
+    local C1, C2, C3, C4 = 0, 265, 345, 485
+    local CW1, CW2, CW3, CW4 = 265, 80, 140, 105
     addCols({
         { MUT .. "Item" .. R, C1, CW1, "LEFT" }, { MUT .. "Quantity" .. R, C2, CW2, "RIGHT" },
         { MUT .. "Cost per Item" .. R, C3, CW3, "RIGHT" }, { MUT .. "Total Cost" .. R, C4, CW4, "RIGHT" },
@@ -313,21 +364,57 @@ local function render(plan)
         if row.vendor > 0 and row.ah == 0 then name = name .. GRY .. " (vendor)" .. R end
         if bags > 0 then name = name .. GRN .. (" (+%d from bags)"):format(bags) .. R; anyBags = true end
         if row.stale then name = name .. RED .. (" price was %dd old when planned"):format(row.age) .. R end
-        local unit
-        if qty > 0 then
-            unit = total / qty
-        else
-            unit = row.ahPrice or row.vendorPrice or 0
-        end
         local seed = row.vendor > 0 and row.seed
         if seed then anySeed = true end
+        local minUnit, maxUnit
+        if row.ah > 0 then
+            local lo = row.ahPriceMin or row.ahPrice
+            local hi = row.ahPriceMax or row.ahPrice
+            if lo then minUnit = lo end
+            if hi then maxUnit = hi end
+        end
+        if row.vendor > 0 and row.vendorPrice then
+            minUnit = minUnit and math.min(minUnit, row.vendorPrice) or row.vendorPrice
+            maxUnit = maxUnit and math.max(maxUnit, row.vendorPrice) or row.vendorPrice
+        end
+        local unitText
+        if minUnit and maxUnit and maxUnit > minUnit then
+            unitText = (seed and "~" or "") .. Money(minUnit) .. " - " .. Money(maxUnit)
+        else
+            local unit = minUnit or (qty > 0 and (total / qty)) or row.ahPrice or row.vendorPrice or 0
+            unitText = (seed and "~" or "") .. Money(unit)
+        end
         grand = grand + total
         addCols({
             { name, C1, CW1, "LEFT", true }, { tostring(qty), C2, CW2, "RIGHT" },
-            { (seed and "~" or "") .. Money(unit), C3, CW3, "RIGHT" }, { Money(total), C4, CW4, "RIGHT" },
+            { unitText, C3, CW3, "RIGHT", true }, { Money(total), C4, CW4, "RIGHT" },
         }, nil, true)
         L[#L].item = row.item
         L[#L].ahSearch = (row.ah > 0)
+        if (row.ahTiers and #row.ahTiers > 2) or (row.ah > 0 and row.vendor > 0) then
+            local tiers, ahQty, ahP, ahCost = row.ahTiers, row.ah, row.ahPrice, row.ahCost
+            local vQty, vP, vCost, isSeed = row.vendor, row.vendorPrice, row.vendorCost, seed
+            local avgUnit = qty > 0 and (total / qty) or nil
+            L[#L].itemTip = function(tt)
+                tt:AddLine(" ")
+                tt:AddLine("Price breakdown", 1, 0.82, 0)
+                if tiers then
+                    for j = 1, #tiers, 2 do
+                        local p, q = tiers[j], tiers[j + 1]
+                        tt:AddDoubleLine(("%d AH @ %s"):format(q, Money(p)), Money(p * q), 1, 1, 1, 1, 1, 1)
+                    end
+                elseif ahQty > 0 then
+                    tt:AddDoubleLine(("%d AH @ %s"):format(ahQty, ahP and Money(ahP) or "?"), Money(ahCost), 1, 1, 1, 1, 1, 1)
+                end
+                if vQty > 0 then
+                    tt:AddDoubleLine(("%d vendor @ %s%s"):format(vQty, isSeed and "~" or "", vP and Money(vP) or "?"),
+                        Money(vCost), 1, 1, 1, 1, 1, 1)
+                end
+                if avgUnit then
+                    tt:AddDoubleLine("Average per item", Money(avgUnit), 0.7, 0.7, 0.7, 1, 1, 1)
+                end
+            end
+        end
     end
     addCols({
         { WHT .. "Total" .. R, C1, CW1, "LEFT" }, { "", C2, CW2, "RIGHT" },
@@ -525,6 +612,7 @@ local function getRow(i)
             self.hl:Show()
             GameTooltip:SetOwner(self, "ANCHOR_CURSOR_RIGHT")
             if GameTooltip.SetItemByID then GameTooltip:SetItemByID(self.item) else GameTooltip:AddLine(Name(self.item)) end
+            if self.itemTip then self.itemTip(GameTooltip) end
             if self.ahSearch then
                 GameTooltip:AddLine("Shift-click to search the AH", 0.4, 0.8, 1)
             end
@@ -661,8 +749,8 @@ local function setLines(lines)
             or line.heading and Skin.Heading() or line.strong and Skin.Strong() or Skin.Body())
         row.fs:SetTextColor(Skin.FG[1], Skin.FG[2], Skin.FG[3])
         row.fs:ClearAllPoints()
-        if line.check then
-            row.fs:SetPoint("LEFT", indent, 0) -- centred on the row, like the tickbox
+        if line.check or (line.button and not line.heading) then
+            row.fs:SetPoint("LEFT", indent, 0) -- centred on the row, like the tickbox / inline button
         else
             row.fs:SetPoint("TOPLEFT", indent, -headTop)
         end
@@ -683,6 +771,7 @@ local function setLines(lines)
             row.sub:Hide()
         end
         row.tip = line.tip
+        row.itemTip = line.itemTip
         row.item = line.item
         row.ahSearch = line.ahSearch
         if line.check then
@@ -748,7 +837,7 @@ local function setLines(lines)
             h = 10
         else
             h = line.check and math.max(24, row.fs:GetStringHeight() + 10)
-                or math.max(14, row.fs:GetStringHeight() + 2) + 3
+                or math.max(14, row.fs:GetStringHeight() + 2, btnH) + 3
         end
         row:SetHeight(h)
 
@@ -1205,13 +1294,7 @@ end
 -- Draw the saved plan for the selected profession (no recalculation).
 -- When Auctionator last started an AH scan (full or quick), or nil.
 local function lastScanTime()
-    local st = Auctionator and Auctionator.SavedState
-    if type(st) ~= "table" then return end
-    local t
-    for _, k in ipairs({ "TimeOfLastReplicateScan", "TimeOfLastBrowseScan", "TimeOfLastGetAllScan" }) do
-        if type(st[k]) == "number" and (not t or st[k] > t) then t = st[k] end
-    end
-    return t
+    return ns.Prices.LastScanTime and ns.Prices.LastScanTime() or nil
 end
 
 -- Redraw when you leave the AH, so a scan you just did shows up in the notice.

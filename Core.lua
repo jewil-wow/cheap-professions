@@ -11,6 +11,8 @@ local DB_DEFAULTS = {
     trainer = {},
     -- learned from the profession window: yields[prof][recipeKey] = numMade
     yields = {},
+    -- per-realm AH order-book depth: ahDepth[realm] = { updatedAt = ts, items = { [itemID] = { t = ts, tiers = { p1, q1, ... } } } }
+    ahDepth = {},
     -- per-profession target skill (absent = 300)
     targets = {},
     opts = {
@@ -49,6 +51,18 @@ ns.MAX_SKILL = 300
 
 function ns.Print(...)
     print("|cff66ccffProfession Leveler|r:", ...)
+end
+
+function ns.RealmKey()
+    if Auctionator and Auctionator.Variables and Auctionator.Variables.GetConnectedRealmRoot then
+        local ok, root = pcall(Auctionator.Variables.GetConnectedRealmRoot)
+        if ok and type(root) == "string" and root ~= "" then return root end
+    end
+    if GetRealmName then
+        local name = GetRealmName()
+        if type(name) == "string" and name ~= "" then return name end
+    end
+    return "default"
 end
 
 function ns.RecipeKey(rec)

@@ -1,6 +1,7 @@
 -- Scan.lua: learn facts the static data lacks from the game's own windows.
 --   * profession window: which recipes this character knows, and live craft yield overrides
 --   * trainer window: the exact skill needed to learn each trainer recipe, and its cost
+--   * auction house: per-price-tier order-book depth from full scans and live searches
 local _, ns = ...
 
 local Scan = {}
@@ -184,3 +185,148 @@ end
 local trainerSoon = ns.Debounce(0.3, Scan.Trainer)
 ns.On("TRAINER_SHOW", function() lastTrainerCount = nil; trainerSoon() end)
 ns.On("TRAINER_UPDATE", trainerSoon)
+
+---------------------------------------------------------------------------
+-- AH order-book depth capture (Auctionator full scans & live AH searches)
+---------------------------------------------------------------------------
+local relevantItems
+local function isRelevantItem(itemID)
+    if type(itemID) ~= "number" then return false end
+    if not relevantItems then
+        relevantItems = {}
+        for _, list in pairs(ns.Data.recipes or {}) do
+            for _, rec in ipairs(list) do
+                if rec.i then relevantItems[rec.i] = true end
+                if rec.book then relevantItems[rec.book] = true end
+                if rec.rg then
+                    for j = 1, #rec.rg, 2 do relevantItems[rec.rg[j]] = true end
+                end
+            end
+        end
+        for _, defs in pairs(ns.Data.requiredTools or {}) do
+            for _, def in ipairs(defs) do
+                if def.item then relevantItems[def.item] = true end
+            end
+        end
+    end
+    return relevantItems[itemID] == true
+end
+
+local function buildTiers(byPrice)
+    local prices = {}
+    for p, q in pairs(byPrice) do
+        if p > 0 and q > 0 then prices[#prices + 1] = p end
+    end
+    if #prices == 0 then return nil end
+    table.sort(prices)
+    local tiers = {}
+    for i = 1, #prices do
+        local p = prices[i]
+        tiers[#tiers + 1] = p
+        tiers[#tiers + 1] = byPrice[p]
+    end
+    return tiers
+end
+
+local function realmDepth()
+    ns.db.ahDepth = ns.db.ahDepth or {}
+    local key = ns.RealmKey()
+    local r = ns.db.ahDepth[key]
+    if type(r) ~= "table" then
+        r = { items = {} }
+        ns.db.ahDepth[key] = r
+    elseif type(r.items) ~= "table" then
+        r.items = {}
+    end
+    return r
+end
+
+-- Process Auctionator's full-scan results (ModernAH replicateInfo or LegacyAH auctionInfo).
+function Scan.FullScan(scanData)
+    if type(scanData) ~= "table" or #scanData == 0 or not ns.db then return end
+    local byItem = {}
+    for i = 1, #scanData do
+        local entry = scanData[i]
+        local info = entry and (entry.replicateInfo or entry.auctionInfo)
+        if info then
+            local count, buyout, itemID = info[3], info[10], info[17]
+            if isRelevantItem(itemID) and count and count > 0 and buyout and buyout > 0 then
+                local unitPrice = math.ceil(buyout / count)
+                local byPrice = byItem[itemID]
+                if not byPrice then
+                    byPrice = {}
+                    byItem[itemID] = byPrice
+                end
+                byPrice[unitPrice] = (byPrice[unitPrice] or 0) + count
+            end
+        end
+    end
+    local now = time and time() or 0
+    local items = {}
+    for itemID, byPrice in pairs(byItem) do
+        local tiers = buildTiers(byPrice)
+        if tiers then items[itemID] = { t = now, tiers = tiers } end
+    end
+    local r = realmDepth()
+    r.items = items
+    r.updatedAt = now
+end
+
+function Scan.CommoditySearch(itemID)
+    if not (C_AuctionHouse and C_AuctionHouse.GetNumCommoditySearchResults and C_AuctionHouse.GetCommoditySearchResultInfo) then return end
+    if not ns.db or not isRelevantItem(itemID) then return end
+    local n = C_AuctionHouse.GetNumCommoditySearchResults(itemID) or 0
+    if n <= 0 then return end
+    local byPrice = {}
+    for i = 1, n do
+        local info = C_AuctionHouse.GetCommoditySearchResultInfo(itemID, i)
+        if info and info.unitPrice and info.unitPrice > 0 and info.quantity and info.quantity > 0 then
+            byPrice[info.unitPrice] = (byPrice[info.unitPrice] or 0) + info.quantity
+        end
+    end
+    local tiers = buildTiers(byPrice)
+    if not tiers then return end
+    local now = time and time() or 0
+    local r = realmDepth()
+    r.items[itemID] = { t = now, tiers = tiers }
+    r.updatedAt = now
+end
+
+function Scan.ItemSearch(itemKey)
+    if not (C_AuctionHouse and C_AuctionHouse.GetNumItemSearchResults and C_AuctionHouse.GetItemSearchResultInfo) then return end
+    local itemID = type(itemKey) == "table" and itemKey.itemID or nil
+    if not ns.db or not isRelevantItem(itemID) then return end
+    local n = C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
+    if n <= 0 then return end
+    local byPrice = {}
+    for i = 1, n do
+        local info = C_AuctionHouse.GetItemSearchResultInfo(itemKey, i)
+        local buyout = info and info.buyoutAmount
+        local qty = info and info.quantity or 1
+        if buyout and buyout > 0 and qty > 0 then
+            local unitPrice = math.ceil(buyout / qty)
+            byPrice[unitPrice] = (byPrice[unitPrice] or 0) + qty
+        end
+    end
+    local tiers = buildTiers(byPrice)
+    if not tiers then return end
+    local now = time and time() or 0
+    local r = realmDepth()
+    r.items[itemID] = { t = now, tiers = tiers }
+    r.updatedAt = now
+end
+
+ns.On("COMMODITY_SEARCH_RESULTS_UPDATED", Scan.CommoditySearch)
+ns.On("ITEM_SEARCH_RESULTS_UPDATED", Scan.ItemSearch)
+
+if Auctionator and Auctionator.EventBus and Auctionator.FullScan
+    and Auctionator.FullScan.Events and Auctionator.FullScan.Events.ScanComplete then
+    local fullScanListener = {
+        ReceiveEvent = function(_, eventName, scanData)
+            if eventName == Auctionator.FullScan.Events.ScanComplete then
+                Scan.FullScan(scanData)
+            end
+        end,
+    }
+    Auctionator.EventBus:Register(fullScanListener, { Auctionator.FullScan.Events.ScanComplete })
+end

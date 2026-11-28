@@ -129,10 +129,12 @@ end
 function Ctx:Supply(item)
     local st = self.supply[item]
     if st then return st end
-    local ah, age, qty = ns.Prices.AH(item)
+    local ah, age, qty, tiers = ns.Prices.AH(item)
     local vendor, seed = ns.Prices.Vendor(item)
+    local ahQty = ah and (qty or INF) or 0
     st = {
-        ah = ah, age = age, ahQty = ah and (qty or INF) or 0, qtyKnown = qty ~= nil,
+        ah = ah, age = age, ahQty = ahQty, qtyKnown = qty ~= nil,
+        tiers = tiers or (ah and { ah, ahQty } or nil),
         vendor = vendor, seed = seed,
         bags = ns.Prices.Bags(item),
     }
@@ -155,13 +157,76 @@ function Ctx:SaleOf(item)
     return v, self.itemSaleSrc[item]
 end
 
--- Unlimited-supply unit price (ignores bags/stock so pass 1 is not skewed by inventory).
-function Ctx:BuyUnit(item)
+-- Walk st.tiers starting at cumulative offset `startUsed`, buying up to `want` units from
+-- tiers strictly cheaper than `maxPrice` (when provided).
+-- Returns cost, bought, minPrice, maxPrice, and (if collectTiers) `{ p1, q1, ... }`.
+local function ahSliceCost(st, startUsed, want, maxPrice, collectTiers)
+    local tiers = st.tiers
+    if not tiers or want <= 1e-9 then return 0, 0 end
+    local rem, cost, bought = want, 0, 0
+    local minP, maxP, usedTiers
+    local cum = 0
+    for i = 1, #tiers, 2 do
+        local p, q = tiers[i], tiers[i + 1]
+        local tierStart = cum
+        local tierEnd = cum + q
+        cum = tierEnd
+        if tierEnd > startUsed + 1e-9 then
+            if maxPrice and p >= maxPrice then break end
+            local avail = tierEnd - math.max(startUsed, tierStart)
+            local take = math.min(rem, avail)
+            cost = cost + take * p
+            bought = bought + take
+            rem = rem - take
+            if not minP then minP = p end
+            maxP = p
+            if collectTiers then
+                usedTiers = usedTiers or {}
+                usedTiers[#usedTiers + 1] = p
+                usedTiers[#usedTiers + 1] = take
+            end
+            if rem <= 1e-9 then break end
+        end
+    end
+    return cost, bought, minP, maxP, usedTiers
+end
+
+-- Cheapest single remaining buy tranche (AH tier or vendor) starting at `startUsed`.
+-- Returns unitPrice, availableQty, isVendor.
+local function nextBuyTranche(st, startUsed)
+    local tiers = st.tiers
+    local vendor = st.vendor
+    if tiers then
+        local cum = 0
+        for i = 1, #tiers, 2 do
+            local p, q = tiers[i], tiers[i + 1]
+            local tierStart = cum
+            local tierEnd = cum + q
+            cum = tierEnd
+            if tierEnd > startUsed + 1e-9 then
+                if vendor and vendor <= p then
+                    return vendor, INF, true
+                end
+                return p, tierEnd - math.max(startUsed, tierStart), false
+            end
+        end
+    end
+    if vendor then return vendor, INF, true end
+    return INF, 0, false
+end
+
+-- Average unit buy price for `qty` units starting from current `st.usedAH`.
+function Ctx:BuyUnit(item, qty)
+    qty = qty or 1
+    if qty <= 1e-9 then return 0 end
     local st = self:Supply(item)
-    local p = INF
-    if st.ah then p = st.ah end
-    if st.vendor and st.vendor < p then p = st.vendor end
-    return p
+    if st.vendor then
+        local ahCost, a = ahSliceCost(st, st.usedAH, qty, st.vendor)
+        return (ahCost + (qty - a) * st.vendor) / qty
+    end
+    local ahCost, a = ahSliceCost(st, st.usedAH, qty, nil)
+    if qty - a > 1e-9 then return INF end
+    return ahCost / qty
 end
 
 -- Recipe that can make `item` at skill s from the allowed set, or nil.
@@ -177,33 +242,29 @@ function Ctx:Maker(item, s)
     return best
 end
 
--- Unlimited-supply cost of one unit of `item` at skill s: buy, or craft if cheaper.
-function Ctx:UnitCost(item, s, depth)
-    local buy = self:BuyUnit(item)
+-- Replacement unit cost of `qty` units of `item` at skill s (starting from current AH cursor):
+-- buy, or craft if cheaper.
+function Ctx:UnitCost(item, s, depth, qty)
+    qty = qty or 1
+    local buy = self:BuyUnit(item, qty)
     if depth >= MAX_DEPTH then return buy end
     local maker = self:Maker(item, s)
     if maker then
+        local y = yieldOf(self.prof, maker)
+        local crafts = qty / y
         local c = 0
         local rg = maker.rg
         for j = 1, #rg, 2 do
-            c = c + self:UnitCost(rg[j], s, depth + 1) * rg[j + 1]
-            if c == INF then break end
+            local u = self:UnitCost(rg[j], s, depth + 1, rg[j + 1] * crafts)
+            if u == INF then c = INF break end
+            c = c + u * rg[j + 1]
         end
-        c = c / yieldOf(self.prof, maker)
-        if c < buy then return c end
+        if c < INF then
+            c = c / y
+            if c < buy then return c end
+        end
     end
     return buy
-end
-
--- Unlimited-supply net cost of one craft of rec at skill s (pass 1 only).
-function Ctx:CraftCost(rec, s)
-    local c = 0
-    local rg = rec.rg
-    for j = 1, #rg, 2 do
-        c = c + self:UnitCost(rg[j], s, 0) * rg[j + 1]
-        if c == INF then return INF end
-    end
-    return c - self.sale[rec] * yieldOf(self.prof, rec)
 end
 
 -- Free units available now: earlier crafts first, then bags.
@@ -213,19 +274,18 @@ local function freeSplit(st, n)
     return fromStock, fromBags
 end
 
--- Buy n units: the cheaper of AH/vendor first, then the other. INF if it can't be covered.
+-- Buy n units: walk AH tiers strictly cheaper than vendor, then vendor for remainder.
+-- Returns totalCost, ahQty, vendorQty, ahMinPrice, ahMaxPrice (or INF if supply is insufficient).
 local function buySplit(st, n)
-    local a, v, rem = 0, 0, n
-    local ahLeft = st.ah and math.max(0, st.ahQty - st.usedAH) or 0
-    if st.vendor and (not st.ah or st.vendor <= st.ah) then
-        v, rem = rem, 0
-    else
-        a = math.min(rem, ahLeft)
-        rem = rem - a
-        if rem > 0 and st.vendor then v, rem = rem, 0 end
+    if n <= 1e-9 then return 0, 0, 0 end
+    if st.vendor then
+        local ahCost, a, minP, maxP = ahSliceCost(st, st.usedAH, n, st.vendor)
+        local v = n - a
+        return ahCost + v * st.vendor, a, v, minP, maxP
     end
-    if rem > 1e-9 then return INF end
-    return a * (st.ah or 0) + v * (st.vendor or 0), a, v
+    local ahCost, a, minP, maxP = ahSliceCost(st, st.usedAH, n, nil)
+    if n - a > 1e-9 then return INF end
+    return ahCost, a, 0, minP, maxP
 end
 
 -- Savepoint / undo stack for tentative supply usage during dry runs.
@@ -252,51 +312,73 @@ function Ctx:RevertUsage(mark)
     self.undoTop = mark
 end
 
--- Supply-aware cost of `qty` units of item at skill s.
+-- Cheapest current marginal tranche (unitPrice, availableQty) for obtaining `item`.
+function Ctx:NextReagentTranche(item, s, depth)
+    local st = self:Supply(item)
+    if not self.pass1 then
+        local stockLeft = st.stock - st.usedStock
+        if stockLeft > 1e-9 then
+            if self.demand then
+                local surplus = math.max(0, stockLeft - self:FutureNeed(item, s))
+                if surplus > 1e-9 then return 0, surplus end
+                local repl = self:UnitCost(item, s, depth, stockLeft)
+                return repl < INF and repl or 0, stockLeft
+            end
+            return 0, stockLeft
+        end
+        local bagsLeft = st.bags - st.usedBags
+        if bagsLeft > 1e-9 then return 0, bagsLeft end
+    end
+    local buyP, buyAvail = nextBuyTranche(st, st.usedAH)
+    if depth < MAX_DEPTH then
+        local maker = self:Maker(item, s)
+        if maker then
+            local craftP, craftAvail = self:NextCraftTranche(maker, s, depth)
+            if craftP < buyP then return craftP, craftAvail end
+        end
+    end
+    return buyP, buyAvail
+end
+
+-- Cheapest current marginal tranche (unitCostPerOutput, maxOutputUnits) for crafting `maker`.
+function Ctx:NextCraftTranche(maker, s, depth)
+    local y = yieldOf(self.prof, maker)
+    local unitCost, maxUnits = 0, INF
+    local rg = maker.rg
+    for j = 1, #rg, 2 do
+        local perUnit = rg[j + 1] / y
+        local p, avail = self:NextReagentTranche(rg[j], s, depth + 1)
+        if p == INF or avail <= 1e-9 then return INF, 0 end
+        unitCost = unitCost + p * perUnit
+        local u = avail / perUnit
+        if u < maxUnits then maxUnits = u end
+    end
+    return unitCost, maxUnits
+end
+
+-- Supply-aware cost of `qty` units of item at skill s, supporting tiered AH prices,
+-- hybrid AH + vendor splits, and hybrid AH/vendor + prep-craft splits.
 -- When commit is false, tentatively updates st.used* (logged to self.undo) so sibling
 -- reagents in the same craft see reduced supply; callers revert self.undo after evaluating.
 function Ctx:ReagentCost(item, qty, s, depth, commit)
     local st = self:Supply(item)
-    local fromStock, fromBags = freeSplit(st, qty)
+    local fromStock, fromBags = 0, 0
+    if not self.pass1 then
+        fromStock, fromBags = freeSplit(st, qty)
+    end
     local rest = qty - fromStock - fromBags
     local stockBefore = st.usedStock
 
-    local buyCost, a, v = 0, 0, 0
-    local craftCost, maker = INF, nil
-    local probeMark
-    if rest > 1e-9 then
-        buyCost, a, v = buySplit(st, rest)
-        if depth < MAX_DEPTH then
-            maker = self:Maker(item, s)
-            if maker then
-                probeMark = self.undoTop
-                if fromStock > 0 or fromBags > 0 then
-                    self:SaveUsage(st)
-                    st.usedStock = st.usedStock + fromStock
-                    st.usedBags = st.usedBags + fromBags
-                end
-                local crafts = rest / yieldOf(self.prof, maker)
-                craftCost = 0
-                local rg = maker.rg
-                for j = 1, #rg, 2 do
-                    craftCost = craftCost + self:ReagentCost(rg[j], rg[j + 1] * crafts, s, depth + 1, false)
-                    if craftCost == INF then break end
-                end
-            end
-        end
-    end
+    local maker = (rest > 1e-9 and depth < MAX_DEPTH) and self:Maker(item, s) or nil
 
-    local cost = math.min(buyCost, craftCost)
-    if cost == INF then
-        if probeMark then self:RevertUsage(probeMark) end
-        return cost
-    end
-    if not commit then
-        if probeMark and buyCost <= craftCost then
-            self:RevertUsage(probeMark)
-            probeMark = nil
+    -- Fast path: no prep-crafting possible (only stock/bags + tiered AH/vendor buy).
+    if not maker then
+        local buyCost, a, v, ahMinP, ahMaxP = 0, 0, 0, nil, nil
+        if rest > 1e-9 then
+            buyCost, a, v, ahMinP, ahMaxP = buySplit(st, rest)
+            if buyCost == INF then return INF end
         end
-        if not probeMark then
+        if not commit then
             if fromStock > 0 or fromBags > 0 or a > 0 or v > 0 then
                 self:SaveUsage(st)
                 st.usedStock = st.usedStock + fromStock
@@ -304,69 +386,167 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
                 st.usedAH = st.usedAH + a
                 st.usedVendor = st.usedVendor + v
             end
+            local cost = buyCost
+            if fromStock > 1e-9 and self.demand then
+                local surplus = math.max(0, (st.stock - stockBefore) - self:FutureNeed(item, s))
+                local needed = math.max(0, fromStock - surplus)
+                if needed > 0 then
+                    local repl = self:UnitCost(item, s, depth, needed)
+                    if repl < INF then cost = cost + needed * repl end
+                end
+            end
+            return cost
         end
+        st.usedStock = st.usedStock + fromStock
+        st.usedBags = st.usedBags + fromBags
+        st.usedAH = st.usedAH + a
+        st.usedVendor = st.usedVendor + v
+        if self.makers[item] then
+            self.consumed[item] = self.consumed[item] or {}
+            addTo(self.consumed[item], s, qty)
+        end
+        if depth == 0 and self.sink then
+            local r = self.sink[item] or { qty = 0, cost = 0, stock = 0, bags = 0, ah = 0, vendor = 0, craft = 0,
+                ahPrice = st.ah, vendorPrice = st.vendor, seed = st.seed }
+            self.sink[item] = r
+            r.qty, r.cost = r.qty + qty, r.cost + buyCost
+            r.stock, r.bags = r.stock + fromStock, r.bags + fromBags
+            r.ah, r.vendor = r.ah + a, r.vendor + v
+            if a > 1e-9 and ahMinP then
+                r.ahPriceMin = r.ahPriceMin and math.min(r.ahPriceMin, ahMinP) or ahMinP
+                r.ahPriceMax = r.ahPriceMax and math.max(r.ahPriceMax, ahMaxP) or ahMaxP
+            end
+        end
+        return buyCost
+    end
+
+    -- Hybrid path: walk cheapest marginal buy and prep-craft tranches until `rest` is covered.
+    local outerMark = self.undoTop
+    if fromStock > 0 or fromBags > 0 then
+        self:SaveUsage(st)
+        st.usedStock = st.usedStock + fromStock
+        st.usedBags = st.usedBags + fromBags
+    end
+
+    local rem = rest
+    local boughtAH, boughtVendor, buySpent = 0, 0, 0
+    local ahMinP, ahMaxP
+    local craftedQty, craftEvalCost = 0, 0
+    local craftBlocked = false
+    local y = yieldOf(self.prof, maker)
+    local rg = maker.rg
+
+    while rem > 1e-9 do
+        local buyP, buyAvail, isVendor = nextBuyTranche(st, st.usedAH)
+        local craftP, craftAvail = INF, 0
+        if not craftBlocked then
+            craftP, craftAvail = self:NextCraftTranche(maker, s, depth)
+        end
+        if buyP == INF and craftP == INF then
+            self:RevertUsage(outerMark)
+            return INF
+        end
+        if buyP <= craftP then
+            local take = math.min(rem, buyAvail)
+            self:SaveUsage(st)
+            if isVendor then
+                st.usedVendor = st.usedVendor + take
+                boughtVendor = boughtVendor + take
+            else
+                st.usedAH = st.usedAH + take
+                boughtAH = boughtAH + take
+                if not ahMinP or buyP < ahMinP then ahMinP = buyP end
+                if not ahMaxP or buyP > ahMaxP then ahMaxP = buyP end
+            end
+            buySpent = buySpent + take * buyP
+            rem = rem - take
+        else
+            local take = math.min(rem, craftAvail)
+            local trancheMark = self.undoTop
+            local crafts = take / y
+            local c = 0
+            for j = 1, #rg, 2 do
+                c = c + self:ReagentCost(rg[j], rg[j + 1] * crafts, s, depth + 1, false)
+                if c == INF then break end
+            end
+            if c == INF then
+                -- Shared base reagent exhaustion (Issue #4): revert this craft tranche and fall back to buying.
+                self:RevertUsage(trancheMark)
+                craftBlocked = true
+            else
+                craftEvalCost = craftEvalCost + c
+                craftedQty = craftedQty + take
+                rem = rem - take
+            end
+        end
+    end
+
+    if not commit then
+        local cost = buySpent + craftEvalCost
         -- For choosing recipes, stock that later steps still need isn't free: using it now
         -- means replacing it later. Only surplus stock costs nothing.
         if fromStock > 1e-9 and self.demand then
             local surplus = math.max(0, (st.stock - stockBefore) - self:FutureNeed(item, s))
             local needed = math.max(0, fromStock - surplus)
             if needed > 0 then
-                local repl = self:UnitCost(item, s, depth)
+                local repl = self:UnitCost(item, s, depth, needed)
                 if repl < INF then cost = cost + needed * repl end
             end
         end
         return cost
     end
 
-    if probeMark then self:RevertUsage(probeMark) end
+    self:RevertUsage(outerMark)
 
     st.usedStock = st.usedStock + fromStock
     st.usedBags = st.usedBags + fromBags
+    st.usedAH = st.usedAH + boughtAH
+    st.usedVendor = st.usedVendor + boughtVendor
     if self.makers[item] then
         -- remember when craftable items are consumed, to value earlier crafts of them
         self.consumed[item] = self.consumed[item] or {}
         addTo(self.consumed[item], s, qty)
     end
 
-    local r
-    if depth == 0 and self.sink then
-        r = self.sink[item] or { qty = 0, cost = 0, stock = 0, bags = 0, ah = 0, vendor = 0, craft = 0,
-            ahPrice = st.ah, vendorPrice = st.vendor, seed = st.seed }
-        self.sink[item] = r
-        r.qty, r.cost = r.qty + qty, r.cost + cost
-        r.stock, r.bags = r.stock + fromStock, r.bags + fromBags
+    local craftActual = 0
+    if craftedQty > 1e-9 then
+        local crafts = craftedQty / y
+        local spentBefore = self.prepSpent or 0
+        for j = 1, #rg, 2 do
+            local rc = self:ReagentCost(rg[j], rg[j + 1] * crafts, s, depth + 1, true)
+            if rc == INF then return INF end
+            craftActual = craftActual + rc
+        end
+        -- this craft's own materials cost (nested extra crafts are recorded separately)
+        local own = craftActual - ((self.prepSpent or 0) - spentBefore)
+        self.prepSpent = (self.prepSpent or 0) + own
+        if self.prepInfo then
+            local pi = self.prepInfo[item] or { qty = 0, crafts = 0, cost = 0, rec = maker }
+            pi.qty, pi.crafts, pi.cost = pi.qty + craftedQty, pi.crafts + crafts, pi.cost + own
+            self.prepInfo[item] = pi
+        end
+        addTo(self.prep, item, craftedQty)
+        if self.prepBatches then
+            table.insert(self.prepBatches, { rec = maker, crafts = crafts, item = item })
+        end
+        addTo(self.prepTotal, item, craftedQty)
+        self.prepRec[item] = maker
     end
 
-    if rest > 1e-9 then
-        if buyCost <= craftCost then
-            st.usedAH, st.usedVendor = st.usedAH + a, st.usedVendor + v
-            if r then r.ah, r.vendor = r.ah + a, r.vendor + v end
-        else
-            local crafts = rest / yieldOf(self.prof, maker)
-            local rg = maker.rg
-            local spentBefore = self.prepSpent or 0
-            for j = 1, #rg, 2 do
-                local rc = self:ReagentCost(rg[j], rg[j + 1] * crafts, s, depth + 1, true)
-                if rc == INF then return INF end
-            end
-            -- this craft's own materials cost (nested extra crafts are recorded separately)
-            local own = craftCost - ((self.prepSpent or 0) - spentBefore)
-            self.prepSpent = (self.prepSpent or 0) + own
-            if self.prepInfo then
-                local pi = self.prepInfo[item] or { qty = 0, crafts = 0, cost = 0, rec = maker }
-                pi.qty, pi.crafts, pi.cost = pi.qty + rest, pi.crafts + crafts, pi.cost + own
-                self.prepInfo[item] = pi
-            end
-            addTo(self.prep, item, rest)
-            if self.prepBatches then
-                table.insert(self.prepBatches, { rec = maker, crafts = crafts, item = item })
-            end
-            addTo(self.prepTotal, item, rest)
-            self.prepRec[item] = maker
-            if r then r.craft = r.craft + rest end
+    local totalCost = buySpent + craftActual
+    if depth == 0 and self.sink then
+        local r = self.sink[item] or { qty = 0, cost = 0, stock = 0, bags = 0, ah = 0, vendor = 0, craft = 0,
+            ahPrice = st.ah, vendorPrice = st.vendor, seed = st.seed }
+        self.sink[item] = r
+        r.qty, r.cost = r.qty + qty, r.cost + totalCost
+        r.stock, r.bags = r.stock + fromStock, r.bags + fromBags
+        r.ah, r.vendor, r.craft = r.ah + boughtAH, r.vendor + boughtVendor, r.craft + craftedQty
+        if boughtAH > 1e-9 and ahMinP then
+            r.ahPriceMin = r.ahPriceMin and math.min(r.ahPriceMin, ahMinP) or ahMinP
+            r.ahPriceMax = r.ahPriceMax and math.max(r.ahPriceMax, ahMaxP) or ahMaxP
         end
     end
-    return cost
+    return totalCost
 end
 
 -- Units of item that steps after skill s will consume (from the previous iteration).
@@ -405,7 +585,7 @@ function Ctx:PointCost(rec, s, commit)
         end
         local repl = saleU
         if keep > 0 then
-            repl = self:UnitCost(rec.i, s, 0)
+            repl = self:UnitCost(rec.i, s, 0, keep)
             if repl == INF or repl < saleU then repl = saleU end
         end
         credit = keep * repl + (made - keep) * saleU
@@ -521,72 +701,92 @@ function Planner.Build(prof, startSkill, target, planned)
         return s >= rec.k[3]
     end
 
-    -- Unlimited-supply cost per skill point for a recipe over the range.
-    local function costCurve(rec)
-        local curve = {}
-        local from = math.max(startSkill, ctx.learn[rec])
-        local to = math.min(target - 1, rec.k[4] - 1)
-        for s = from, to do
-            local ch = Planner.Chance(rec, s)
-            if ch > 0 then
-                local c = ctx:CraftCost(rec, s)
-                if c < INF then
-                    if avoidGreen and isGreen(rec, s) then c = c + ctx.sale[rec] * yieldOf(prof, rec) end
-                    curve[s] = c / ch
-                end
+    -- Pass 1: free recipes give the baseline; add paid recipes while they save more than they cost.
+    -- Evaluates AH price tiers sequentially (ignoring bags/stock so inventory does not skew pattern
+    -- choices) so thin "bait" auctions cannot fool Pass 1.
+    ctx.pass1 = true
+
+    local function evalPass1(rec, s, keepUsage)
+        local ch = Planner.Chance(rec, s)
+        if ch <= 0 then return INF end
+        local crafts = 1 / ch
+        local mark = ctx.undoTop
+        local mats = 0
+        local rg = rec.rg
+        for j = 1, #rg, 2 do
+            mats = mats + ctx:ReagentCost(rg[j], rg[j + 1] * crafts, s, 0, false)
+            if mats == INF then
+                ctx:RevertUsage(mark)
+                return INF
             end
         end
-        return curve
+        local credit = (avoidGreen and isGreen(rec, s)) and 0 or (ctx.sale[rec] * crafts * yieldOf(prof, rec))
+        if not keepUsage then ctx:RevertUsage(mark) end
+        return mats - credit
     end
 
-    -- Pass 1: free recipes give the baseline; add paid recipes while they save more than they cost.
-    local best = {}
-    for s = startSkill, target - 1 do best[s] = INF end
-    local curves = {}
+    local allowedList, paid, unpriced = {}, {}, {}
     for _, rec in ipairs(candidates) do
         if ctx.allowed[rec] then
-            curves[rec] = costCurve(rec)
-            for s, c in pairs(curves[rec]) do
-                if c < best[s] then best[s] = c end
-            end
+            allowedList[#allowedList + 1] = rec
+        elseif ctx.acq[rec] then
+            paid[#paid + 1] = rec
+        elseif ctx.acqHow[rec] == "unpriced" or ctx.acqHow[rec] == "special" or ctx.acqHow[rec] == "spec" then
+            unpriced[#unpriced + 1] = rec
         end
+    end
+
+    local best = {}
+    local function buildBest()
+        local baseMark = ctx.undoTop
+        for s = startSkill, target - 1 do
+            local pick, pickCost
+            for _, rec in ipairs(allowedList) do
+                if ctx.learn[rec] <= s and rec.k[4] > s then
+                    local c = evalPass1(rec, s, false)
+                    if c < INF and (not pickCost or c < pickCost) then pick, pickCost = rec, c end
+                end
+            end
+            best[s] = pickCost or INF
+            if pick then evalPass1(pick, s, true) end
+        end
+        ctx:RevertUsage(baseMark)
     end
 
     local BIG = 1e9 -- value of covering a skill point that nothing else covers
-    local function savings(curve)
+    local function savingsOf(rec)
+        local from = math.max(startSkill, ctx.learn[rec])
+        local to = math.min(target - 1, rec.k[4] - 1)
+        if from > to then return 0 end
+        local candMark = ctx.undoTop
         local total = 0
-        for s, c in pairs(curve) do
-            if best[s] == INF then total = total + BIG
-            elseif c < best[s] then total = total + (best[s] - c) end
+        for s = from, to do
+            local stepMark = ctx.undoTop
+            local c = evalPass1(rec, s, true)
+            if c < best[s] then
+                if best[s] == INF then total = total + BIG
+                else total = total + (best[s] - c) end
+            else
+                ctx:RevertUsage(stepMark)
+            end
         end
+        ctx:RevertUsage(candMark)
         return total
     end
 
-    local paid, unpriced = {}, {}
-    for _, rec in ipairs(candidates) do
-        if not ctx.allowed[rec] then
-            if ctx.acq[rec] then
-                curves[rec] = costCurve(rec)
-                table.insert(paid, rec)
-            elseif ctx.acqHow[rec] == "unpriced" or ctx.acqHow[rec] == "special" or ctx.acqHow[rec] == "spec" then
-                table.insert(unpriced, rec)
-            end
-        end
-    end
-
+    buildBest()
     while true do
         local pick, pickGain
         for _, rec in ipairs(paid) do
             if not ctx.allowed[rec] then
-                local gain = savings(curves[rec]) - ctx.acq[rec]
+                local gain = savingsOf(rec) - ctx.acq[rec]
                 if gain > 0 and (not pickGain or gain > pickGain) then pick, pickGain = rec, gain end
             end
         end
         if not pick then break end
         ctx.allowed[pick] = true
-        for s, c in pairs(curves[pick]) do
-            if c < best[s] then best[s] = c end
-        end
+        allowedList[#allowedList + 1] = pick
+        buildBest()
     end
 
     -- Tools with a craft window (e.g. orange range) are placed at the costliest skill point
@@ -610,10 +810,11 @@ function Planner.Build(prof, startSkill, target, planned)
     -- Unpriced patterns that would have helped, if you can find them.
     local missed = {}
     for _, rec in ipairs(unpriced) do
-        local gain = savings(costCurve(rec))
+        local gain = savingsOf(rec)
         if gain > 0 then table.insert(missed, { rec = rec, gain = gain }) end
     end
     table.sort(missed, function(a, b) return a.gain > b.gain end)
+    ctx.pass1 = false
 
     -- Pass 2: allocate skill points.
     local usable = {}
@@ -707,6 +908,12 @@ function Planner.Build(prof, startSkill, target, planned)
                 else
                     for _, k in ipairs({ "qty", "cost", "stock", "bags", "ah", "vendor", "craft" }) do
                         m[k] = m[k] + r[k]
+                    end
+                    if r.ahPriceMin then
+                        m.ahPriceMin = m.ahPriceMin and math.min(m.ahPriceMin, r.ahPriceMin) or r.ahPriceMin
+                    end
+                    if r.ahPriceMax then
+                        m.ahPriceMax = m.ahPriceMax and math.max(m.ahPriceMax, r.ahPriceMax) or r.ahPriceMax
                     end
                 end
             end
@@ -834,15 +1041,29 @@ function Planner.Build(prof, startSkill, target, planned)
         for item, st in pairs(ctx.supply) do
             local need = st.usedBags + st.usedAH + st.usedVendor
             if need > 1e-6 then
+                local ahCount = math.ceil(st.usedAH - 1e-6)
+                local vendorCount = math.ceil(st.usedVendor - 1e-6)
+                local ahCost, ahBought, ahMinP, ahMaxP, ahTiers = 0, 0
+                if ahCount > 0 then
+                    ahCost, ahBought, ahMinP, ahMaxP, ahTiers = ahSliceCost(st, 0, ahCount, nil, true)
+                    if ahCount - ahBought > 1e-9 then
+                        local fallbackP = ahMaxP or st.ah or 0
+                        ahCost = ahCost + (ahCount - ahBought) * fallbackP
+                    end
+                end
                 local row = {
                     item = item,
                     bags = st.usedBags,
-                    ah = math.ceil(st.usedAH - 1e-6),
-                    vendor = math.ceil(st.usedVendor - 1e-6),
-                    ahPrice = st.ah, vendorPrice = st.vendor, seed = st.seed,
+                    ah = ahCount,
+                    vendor = vendorCount,
+                    ahPrice = ahMinP or st.ah,
+                    ahPriceMin = ahMinP,
+                    ahPriceMax = ahMaxP,
+                    ahTiers = (ahTiers and #ahTiers > 2) and ahTiers or nil,
+                    vendorPrice = st.vendor, seed = st.seed,
                     ahQty = st.qtyKnown and st.ahQty or nil, age = st.age,
                 }
-                row.ahCost = row.ah * (st.ah or 0)
+                row.ahCost = ahCost
                 row.vendorCost = row.vendor * (st.vendor or 0)
                 row.thin = row.ah > 0 and (not st.qtyKnown or row.ah > st.ahQty * thinRatio)
                 row.stale = row.ah > 0 and st.age and st.age >= 1

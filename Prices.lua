@@ -1,4 +1,4 @@
--- Prices.lua: buy prices (Auctionator AH + vendor), AH supply, and sale values.
+-- Prices.lua: buy prices (Auctionator AH + tiered order-book depth + vendor), AH supply, and sale values.
 local addonName, ns = ...
 
 local Prices = {}
@@ -10,10 +10,60 @@ local RequestLoad = (C_Item and C_Item.RequestLoadItemDataByID) or function() en
 
 local API = Auctionator and Auctionator.API and Auctionator.API.v1
 
--- Lowest AH buyout from the latest Auctionator scan, its age in days, and the
--- quantity listed (summed across all prices, on the most recent scan day).
+-- Latest Auctionator scan timestamp (full replicate, browse, or legacy getall), or nil.
+function Prices.LastAuctionatorScanTime()
+    local st = Auctionator and Auctionator.SavedState
+    if type(st) ~= "table" then return end
+    local t
+    for _, k in ipairs({ "TimeOfLastReplicateScan", "TimeOfLastBrowseScan", "TimeOfLastGetAllScan" }) do
+        if type(st[k]) == "number" and (not t or st[k] > t) then t = st[k] end
+    end
+    return t
+end
+
+-- Latest AH price update timestamp across Auctionator scans and captured order-book depth.
+function Prices.LastScanTime()
+    local t = Prices.LastAuctionatorScanTime()
+    local all = ns.db and ns.db.ahDepth
+    local realm = type(all) == "table" and all[ns.RealmKey()]
+    local dt = realm and realm.updatedAt
+    if type(dt) == "number" and (not t or dt > t) then t = dt end
+    return t
+end
+
+-- Fresh captured order-book depth entry for itemID on this realm, or nil when absent,
+-- expired past maxAgeDays, or superseded by a newer Auctionator scan.
+local function depthEntry(itemID)
+    local all = ns.db and ns.db.ahDepth
+    if type(all) ~= "table" then return end
+    local realm = all[ns.RealmKey()]
+    local entry = realm and realm.items and realm.items[itemID]
+    if type(entry) ~= "table" or type(entry.tiers) ~= "table" or #entry.tiers < 2 then return end
+    local ts = entry.t
+    if type(ts) ~= "number" then return end
+    local now = time and time() or 0
+    local ageSec = math.max(0, now - ts)
+    local maxAge = ns.db.opts and ns.db.opts.maxAgeDays
+    if maxAge and ageSec > maxAge * 86400 then return end
+    local lastAuc = Prices.LastAuctionatorScanTime()
+    if lastAuc and lastAuc > ts + 60 then return end
+    return entry, math.floor(ageSec / 86400)
+end
+
+-- Lowest AH buyout, its age in days, total quantity listed, and optional per-price-tier
+-- depth list `{ price1, qty1, price2, qty2, ... }` sorted ascending by unit price.
+-- Prefers fresh captured order-book depth and falls back cleanly to Auctionator's flat price.
 -- Returns nil when there is no usable AH data.
 function Prices.AH(itemID)
+    local entry, depthAge = depthEntry(itemID)
+    if entry then
+        local tiers = entry.tiers
+        local total = 0
+        for i = 2, #tiers, 2 do total = total + tiers[i] end
+        if total > 0 and tiers[1] and tiers[1] > 0 then
+            return tiers[1], depthAge, total, tiers
+        end
+    end
     if not API then return end
     local ok, price = pcall(API.GetAuctionPriceByItemID, addonName, itemID)
     if not ok or not price or price <= 0 then return end

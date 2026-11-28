@@ -132,6 +132,10 @@ local prints = {}
 local mockTooltip = { lines = {}, itemID = nil, shown = false }
 local mockShoppingLists = {}
 local mockConvertedTerms = {}
+local mockCommodityResults = {}
+local mockAucConfig = { replicate_scan_3 = true }
+local mockItemResults = {}
+local mockEventBusListeners = {}
 
 GameTooltip = {
     SetOwner = function() mockTooltip.lines = {}; mockTooltip.itemID = nil end,
@@ -206,8 +210,62 @@ function GetTrainerServiceSkillReq(i) local s = mockTrainerServices[i] return s 
 function GetTrainerServiceCost(i) local s = mockTrainerServices[i] return s and s.cost end
 function GetTrainerServiceItemLink(i) local s = mockTrainerServices[i] return s and s.link end
 
+function GetRealmName() return "TestRealm" end
+
+C_AuctionHouse = {
+    HasFullCommoditySearchResults = function(itemID)
+        return mockCommodityResults[itemID] ~= nil
+    end,
+    GetNumCommoditySearchResults = function(itemID)
+        local list = mockCommodityResults[itemID]
+        return list and #list or 0
+    end,
+    GetCommoditySearchResultInfo = function(itemID, i)
+        local list = mockCommodityResults[itemID]
+        return list and list[i] or nil
+    end,
+    HasFullItemSearchResults = function(itemKey)
+        local id = itemKey and itemKey.itemID
+        return id ~= nil and mockItemResults[id] ~= nil
+    end,
+    GetNumItemSearchResults = function(itemKey)
+        local id = itemKey and itemKey.itemID
+        local list = id and mockItemResults[id]
+        return list and #list or 0
+    end,
+    GetItemSearchResultInfo = function(itemKey, i)
+        local id = itemKey and itemKey.itemID
+        local list = id and mockItemResults[id]
+        return list and list[i] or nil
+    end,
+}
+
 Auctionator = {
     SavedState = {},
+    Constants = { IsLegacyAH = false },
+    Config = {
+        Options = { REPLICATE_SCAN = "replicate_scan_3" },
+        Get = function(opt) return mockAucConfig[opt] end,
+        Set = function(opt, val) mockAucConfig[opt] = val end,
+    },
+    FullScan = {
+        Events = {
+            ScanComplete = "replicate_scan_complete",
+        },
+    },
+    EventBus = {
+        Register = function(_, listener, events)
+            for _, ev in ipairs(events) do
+                mockEventBusListeners[ev] = mockEventBusListeners[ev] or {}
+                table.insert(mockEventBusListeners[ev], listener)
+            end
+        end,
+        Fire = function(_, _, ev, ...)
+            for _, l in ipairs(mockEventBusListeners[ev] or {}) do
+                l:ReceiveEvent(ev, ...)
+            end
+        end,
+    },
     API = { v1 = {
         GetAuctionPriceByItemID = function(_, id) return mockAucPrice[id] end,
         GetAuctionAgeByItemID = function(_, id) return mockAucAge[id] or 0 end,
@@ -274,7 +332,11 @@ local function resetEnv()
     mockTooltip = { lines = {}, itemID = nil, shown = false }
     mockShoppingLists = {}
     mockConvertedTerms = {}
+    mockCommodityResults = {}
+    mockItemResults = {}
     Auctionator.SavedState = {}
+    Auctionator.Constants.IsLegacyAH = false
+    mockAucConfig = { replicate_scan_3 = true }
     jewilUI_ProfessionLevelerDB = nil
     jewilUI_ProfessionLevelerCharDB = nil
     if ns.UI and ns.UI._live then
@@ -2372,6 +2434,431 @@ test("issue #10: training a higher rank hides obsolete rank banner on live refre
     onEvent(frames[1], "SKILL_LINES_CHANGED")
     eq(ns.UI._live.tailoring, plan, "SKILL_LINES_CHANGED keeps existing plan instance")
     eqList(visibleRankBanners(), {}, "150 banner disappears from window once maxRank is 225")
+end)
+
+-- =========================================================================
+-- Issue #17: Tiered AH pricing (order-book depth)
+-- =========================================================================
+
+-- Simulates an Auctionator Replicate Full Scan: updates Auctionator's flat min/qty DB
+-- and fires Auctionator.FullScan.Events.ScanComplete with individual auction entries.
+local function fireFullScan(entries)
+    local scanData = {}
+    local minPrice, totalQty = {}, {}
+    for _, e in ipairs(entries) do
+        local qty = e.qty or 1
+        local buyout = e.buyout or ((e.unitPrice or 0) * qty)
+        local rep = {}
+        rep[3] = qty
+        rep[10] = buyout
+        rep[17] = e.item
+        scanData[#scanData + 1] = { replicateInfo = rep }
+        if qty > 0 and buyout > 0 then
+            local unit = math.ceil(buyout / qty)
+            if not minPrice[e.item] or unit < minPrice[e.item] then minPrice[e.item] = unit end
+            totalQty[e.item] = (totalQty[e.item] or 0) + qty
+        end
+    end
+    for id, p in pairs(minPrice) do
+        setAH(id, p, totalQty[id], 0)
+    end
+    Auctionator.EventBus:Fire(nil, Auctionator.FullScan.Events.ScanComplete, scanData)
+end
+
+-- Simulates a live WoW commodity AH search (COMMODITY_SEARCH_RESULTS_UPDATED).
+-- tiers = { { unitPrice, qty }, ... }
+local function fireCommoditySearch(itemID, tiers)
+    local results = {}
+    local minP, totalQ = nil, 0
+    for _, t in ipairs(tiers) do
+        results[#results + 1] = { unitPrice = t[1], quantity = t[2] }
+        if t[1] > 0 and t[2] > 0 then
+            if not minP or t[1] < minP then minP = t[1] end
+            totalQ = totalQ + t[2]
+        end
+    end
+    mockCommodityResults[itemID] = results
+    if minP then setAH(itemID, minP, totalQ, 0) end
+    onEvent(frames[1], "COMMODITY_SEARCH_RESULTS_UPDATED", itemID)
+end
+
+-- Simulates a live WoW non-commodity item AH search (ITEM_SEARCH_RESULTS_UPDATED).
+-- listings = { { buyout = copper_or_nil, qty = n }, ... }
+local function fireItemSearch(itemID, listings)
+    local results = {}
+    local minP, totalQ = nil, 0
+    for _, l in ipairs(listings) do
+        local qty = l.qty or 1
+        results[#results + 1] = { buyoutAmount = l.buyout, quantity = qty }
+        if l.buyout and l.buyout > 0 and qty > 0 then
+            local unit = math.ceil(l.buyout / qty)
+            if not minP or unit < minP then minP = unit end
+            totalQ = totalQ + qty
+        end
+    end
+    mockItemResults[itemID] = results
+    if minP then setAH(itemID, minP, totalQ, 0) end
+    onEvent(frames[1], "ITEM_SEARCH_RESULTS_UPDATED", { itemID = itemID })
+end
+
+local function findMaterialRowCols(lines, itemName)
+    for _, l in ipairs(lines) do
+        if l.cols and #l.cols == 4 and stripColor(l.cols[1][1]):find(itemName, 1, true) then
+            return l.cols
+        end
+    end
+end
+
+test("issue #17: FullScan captures per-tier depth and Planner computes exact tiered AH cost & price range", function()
+    -- Tailoring 1->21: 10 crafts of Bolt of Linen Cloth (20 Linen Cloth) + 10 shirts reusing them.
+    -- Two stacks at 50c (2 + 3 = 5), then 10 @ 200c, then 100 @ 500c.
+    -- Exact cost for 20 units: 5*50 + 10*200 + 5*500 = 250 + 2000 + 2500 = 4750c.
+    fireFullScan({
+        { item = 2589, unitPrice = 50, qty = 2 },
+        { item = 2589, unitPrice = 50, qty = 3 },
+        { item = 2589, unitPrice = 200, qty = 10 },
+        { item = 2589, unitPrice = 500, qty = 100 },
+        { item = 999999, unitPrice = 10, qty = 50 }, -- irrelevant non-profession item
+    })
+
+    local plan = assert(ns.Planner.Build("tailoring", 1, 21))
+    eq(#plan.gaps, 0, "no gaps")
+    local linen = assert(findShopRow(plan, 2589), "Linen Cloth in shopping list")
+    eq(linen.ah, 20, "buys 20 Linen Cloth")
+    eq(linen.ahCost, 4750, "exact tiered AH cost (5*50 + 10*200 + 5*500)")
+    eq(plan.totals.ah, 4750, "totals.ah equals tiered AH cost")
+    near(plan.totals.net, plan.totals.ah + plan.totals.vendor + plan.totals.recipes - plan.totals.sale,
+        1e-4, "totals.net identity")
+
+    local lines = ns.UI.Render(plan)
+    local cols = assert(findMaterialRowCols(lines, "Linen Cloth"), "Linen Cloth row rendered")
+    local unitCol = stripColor(cols[3][1])
+    ok(unitCol:find("50c", 1, true) and unitCol:find("5s 00c", 1, true),
+        "Cost per Item displays price range (50c - 5s 00c), got: " .. unitCol)
+
+    -- Freeze/thaw preserves tiered pricing and rendered output
+    local frozen = ns.UI._freeze(plan, "tailoring")
+    local thawed = ns.UI._thaw(frozen, ns.UI._byKey("tailoring"))
+    local cols2 = assert(findMaterialRowCols(ns.UI.Render(thawed), "Linen Cloth"))
+    eq(stripColor(cols2[3][1]), unitCol, "thawed price range matches")
+end)
+
+test("issue #17: Pass 1 is immune to bait auctions on paid patterns and baseline recipes", function()
+    -- Baseline at skill 40->50: crafted Bolts (2x Linen @ 500c = 1000c) + Coarse Thread (10c) ~= 1010c/pt.
+    setAH(2589, 500, 500)  -- Linen Cloth
+    setAH(2996, 2000, 500) -- Bolt of Linen Cloth
+    setAH(2320, 10, 500)   -- Coarse Thread
+
+    -- (a) Bait auction on a paid pattern's reagent (Silk Cloth 4306): 1 @ 10c, 200 @ 5000c.
+    -- Pattern costs 2000c. True savings from 1 cheap Silk Cloth is ~1000c (< 2000c), so MUST NOT buy.
+    local baitPaid = {
+        i = 999301, n = "Test Bait Pattern", k = { 40, 50, 55, 60 },
+        src = "b", book = 999302, req = 40, rg = { 4306, 1 },
+    }
+    -- (b) Bait auction on a free recipe's reagent (Mageweave Cloth 4338): 1 @ 10c, 200 @ 5000c.
+    -- Real deal paid pattern uses Runecloth (14047) @ 200c (plentiful), book costs 1000c.
+    -- Over 9 remaining points it genuinely saves ~9*(1010 - 200) = ~7290c > 1000c, so MUST buy.
+    local baitFree = {
+        i = 999303, n = "Test Bait Free", k = { 40, 50, 55, 60 },
+        src = "a", rg = { 4338, 1 },
+    }
+    local realDeal = {
+        i = 999304, n = "Test Real Deal", k = { 40, 50, 55, 60 },
+        src = "b", book = 999305, req = 40, rg = { 14047, 1 },
+    }
+
+    local baseLen = #ns.Data.recipes.tailoring
+    local function cleanup()
+        while #ns.Data.recipes.tailoring > baseLen do
+            table.remove(ns.Data.recipes.tailoring)
+        end
+    end
+
+    local okRun, err = pcall(function()
+        table.insert(ns.Data.recipes.tailoring, baitPaid)
+        setAH(999302, 2000, 1)
+        fireCommoditySearch(4306, { { 10, 1 }, { 5000, 200 } })
+
+        local planA = assert(ns.Planner.Build("tailoring", 40, 50))
+        for _, a in ipairs(planA.acquire) do
+            ok(a.rec ~= baitPaid, "Pass 1 must not buy pattern fooled by 1-unit bait auction")
+        end
+
+        -- Now test (b): bait auction on a free recipe must not hide a genuinely profitable pattern
+        table.insert(ns.Data.recipes.tailoring, baitFree)
+        table.insert(ns.Data.recipes.tailoring, realDeal)
+        setAH(999305, 1000, 1)
+        fireCommoditySearch(4338, { { 10, 1 }, { 5000, 200 } })
+        fireCommoditySearch(14047, { { 200, 200 } })
+
+        local planB = assert(ns.Planner.Build("tailoring", 40, 50))
+        local boughtReal = false
+        for _, a in ipairs(planB.acquire) do
+            if a.rec == realDeal then boughtReal = true end
+        end
+        ok(boughtReal, "Pass 1 buys profitable pattern even when a free recipe has a 1-unit bait auction")
+    end)
+    cleanup()
+    if not okRun then error(err, 0) end
+end)
+
+test("issue #17: hybrid AH + vendor split buys only AH tiers cheaper than vendor", function()
+    -- Coarse Thread (2320) vendor price is 10c (VendorSeed).
+    -- AH has 5 @ 4c (cheaper than vendor) and 50 @ 25c (pricier than vendor).
+    -- Tailoring 40->55 uses >= 14 Coarse Thread.
+    setAH(2589, 100, 500)  -- Linen Cloth
+    setAH(2996, 1000, 500) -- Bolt of Linen Cloth (crafted from Linen instead)
+    fireCommoditySearch(2320, { { 4, 5 }, { 25, 50 } })
+
+    local plan = assert(ns.Planner.Build("tailoring", 40, 55))
+    eq(#plan.gaps, 0, "no gaps")
+    local thread = assert(findShopRow(plan, 2320), "Coarse Thread in shopping list")
+    eq(thread.ah, 5, "buys only the 5 AH units priced below vendor (4c < 10c)")
+    ok(thread.vendor >= 5, "buys remaining Coarse Thread from vendor instead of 25c AH tier")
+    eq(thread.ahCost, 20, "AH cost is 5 * 4c = 20c")
+    eq(thread.vendorCost, thread.vendor * 10, "vendor cost is vendor qty * 10c")
+end)
+
+test("issue #17: hybrid AH + prep-craft split buys cheap AH tiers and prep-crafts the rest", function()
+    -- Tailoring 50->56: Bolts of Linen Cloth (2996) are grey at 50 and prep-craftable from 2x Linen (2589).
+    -- Linen Cloth = 100c -> prep-crafting 1 Bolt costs 200c.
+    -- Bolts on AH: 3 @ 120c (cheaper than crafting) + 50 @ 500c (pricier than crafting).
+    -- Linen Belt (50->56) needs ~7 Bolts total.
+    setAH(2589, 100, 500) -- Linen Cloth @ 100c (200c per crafted Bolt)
+    fireCommoditySearch(2996, { { 120, 3 }, { 500, 50 } })
+
+    local plan = assert(ns.Planner.Build("tailoring", 50, 56))
+    eq(#plan.gaps, 0, "no gaps")
+    local bolts = assert(findShopRow(plan, 2996), "buys cheap AH Bolts")
+    local linen = assert(findShopRow(plan, 2589), "buys Linen Cloth to prep-craft remaining Bolts")
+    eq(bolts.ah, 3, "buys exactly the 3 Bolts priced below craft cost (120c < 200c)")
+    eq(bolts.ahCost, 360, "3 cheap AH Bolts cost 360c")
+    ok(linen.ah >= 6, "prep-crafts remaining Bolts from Linen Cloth")
+    -- Total AH cost must be strictly cheaper than crafting all Bolts (every bought Bolt saves 80c)
+    local totalBolts = bolts.ah + linen.ah / 2
+    ok(plan.totals.ah < totalBolts * 200, "hybrid AH + prep-craft beats all-craft cost")
+end)
+
+test("issue #17: live item search (ITEM_SEARCH_RESULTS_UPDATED) captures depth and ignores bid-only listings", function()
+    -- Copper Bar (2840): 1 @ 500c buyout, 1 @ 2000c buyout, plus 5 bid-only (must be ignored).
+    -- Engineering 30->32 with Handful of Copper Bolts (1 Copper Bar per craft, orange 30..45) = 2 Copper Bars.
+    mockBags[6219] = 1 -- Arclight Spanner
+    fireItemSearch(2840, {
+        { buyout = 500, qty = 1 },
+        { buyout = 2000, qty = 1 },
+        { buyout = nil, qty = 5 }, -- bid-only, no buyout
+    })
+
+    local plan = assert(ns.Planner.Build("engineering", 30, 32))
+    eq(#plan.gaps, 0, "no gaps")
+    local copper = assert(findShopRow(plan, 2840), "Copper Bar in shopping list")
+    eq(copper.ah, 2, "buys 2 Copper Bars")
+    eq(copper.ahCost, 2500, "exact tiered buyout cost (500 + 2000) ignoring bid-only listing")
+end)
+
+test("issue #17: graceful fallback when depth is absent, expired, or superseded by a newer Auctionator scan", function()
+    -- (a) No depth data: flat Auctionator prices work unchanged
+    setAH(2589, 100, 500)
+    local planFlat = assert(ns.Planner.Build("tailoring", 1, 21))
+    local linenFlat = assert(findShopRow(planFlat, 2589))
+    eq(linenFlat.ah, 20, "flat fallback buys 20 Linen Cloth")
+    eq(linenFlat.ahCost, 2000, "flat fallback costs 20 * 100c")
+    local colsFlat = assert(findMaterialRowCols(ns.UI.Render(planFlat), "Linen Cloth"))
+    ok(not stripColor(colsFlat[3][1]):find("-", 1, true), "flat price does not show a range")
+
+    -- (b) Depth data expires after maxAgeDays while Auctionator has fresh flat price
+    fireCommoditySearch(2589, { { 50, 5 }, { 500, 100 } })
+    fakeNow = fakeNow + (ns.db.opts.maxAgeDays + 1) * 86400
+    setAH(2589, 150, 100, 0) -- fresh flat Auctionator price
+    local planExpired = assert(ns.Planner.Build("tailoring", 1, 21))
+    local linenExpired = assert(findShopRow(planExpired, 2589))
+    eq(linenExpired.ahCost, 3000, "expired depth falls back to fresh flat Auctionator price (20 * 150c)")
+
+    -- (c) Depth data superseded by a newer Auctionator browse scan falls back to flat Auctionator price
+    fireCommoditySearch(2589, { { 50, 5 }, { 500, 100 } })
+    Auctionator.SavedState.TimeOfLastBrowseScan = fakeNow + 300
+    setAH(2589, 300, 100, 0)
+    local planSuperseded = assert(ns.Planner.Build("tailoring", 1, 21))
+    local linenSuperseded = assert(findShopRow(planSuperseded, 2589))
+    eq(linenSuperseded.ahCost, 6000, "depth older than newer Auctionator scan falls back to flat price (20 * 300c)")
+end)
+
+test("issue #17: Step 3 Materials tooltip shows tier breakdown and Step 4 stepTip shows AH range", function()
+    -- Multi-tier Linen Cloth: 5 @ 50c, 10 @ 200c, 100 @ 500c -> Tailoring 1->21 buys 20 Linen Cloth.
+    fireFullScan({
+        { item = 2589, unitPrice = 50, qty = 5 },
+        { item = 2589, unitPrice = 200, qty = 10 },
+        { item = 2589, unitPrice = 500, qty = 100 },
+    })
+    -- Also test hybrid AH+vendor on Coarse Thread (5 @ 4c AH, 50 @ 25c AH, 10c vendor)
+    fireCommoditySearch(2320, { { 4, 5 }, { 25, 50 } })
+
+    ns.UI.Show("tailoring", 1, 21)
+    local plan = assert(ns.UI._live.tailoring)
+
+    -- Find the rendered Materials row button for Linen Cloth and Coarse Thread and trigger OnEnter
+    local function hoverMaterialRow(itemID)
+        for _, f in ipairs(frames) do
+            if f._shown and f.item == itemID and f.scripts and f.scripts.OnEnter then
+                mockTooltip = { lines = {}, itemID = nil, shown = false }
+                f.scripts.OnEnter(f)
+                return mockTooltip
+            end
+        end
+    end
+
+    local ttLinen = assert(hoverMaterialRow(2589), "Linen Cloth row found")
+    local joinedLinen = stripColor(table.concat(ttLinen.lines, "\n"))
+    ok(joinedLinen:find("Price breakdown", 1, true), "Linen tooltip has Price breakdown")
+    ok(joinedLinen:find("5 AH @ 50c", 1, true), "Linen tooltip lists tier 1 (5 @ 50c)")
+    ok(joinedLinen:find("10 AH @ 2s 00c", 1, true), "Linen tooltip lists tier 2 (10 @ 2s 00c)")
+    ok(joinedLinen:find("5 AH @ 5s 00c", 1, true), "Linen tooltip lists tier 3 (5 @ 5s 00c)")
+    ok(joinedLinen:find("Average per item", 1, true), "Linen tooltip lists average")
+    ok(joinedLinen:find("Shift-click to search the AH", 1, true), "Linen tooltip keeps Shift-click hint")
+
+    local ttThread = assert(hoverMaterialRow(2320), "Coarse Thread row found")
+    local joinedThread = stripColor(table.concat(ttThread.lines, "\n"))
+    ok(joinedThread:find("Price breakdown", 1, true), "Coarse Thread tooltip has Price breakdown")
+    ok(joinedThread:find("5 AH @ 4c", 1, true), "Coarse Thread tooltip lists AH tier")
+    ok(joinedThread:find("vendor @ ~10c", 1, true), "Coarse Thread tooltip lists vendor portion")
+    ok(joinedThread:find("Shift-click to search the AH", 1, true), "Coarse Thread tooltip keeps Shift-click hint")
+
+    -- Step 4 stepTip shows min-max AH range when a step spans multiple price tiers
+    local function findStepTipText(p, needle)
+        local tt = {
+            buf = {},
+            AddLine = function(self, s) self.buf[#self.buf + 1] = stripColor(s) end,
+            AddDoubleLine = function(self, l, r) self.buf[#self.buf + 1] = stripColor(l) .. " | " .. stripColor(r) end,
+        }
+        for _, l in ipairs(ns.UI.Render(p)) do
+            if l.tip then
+                tt.buf = {}
+                l.tip(tt)
+                local txt = table.concat(tt.buf, "\n")
+                if txt:find(needle, 1, true) then return txt end
+            end
+        end
+    end
+    ok(findStepTipText(plan, "2 AH @ 50c-2s 00c"), "Step 4 stepTip shows range for craft spanning 2 tiers")
+
+    -- Merged multi-skill step (Engineering 30->38 Handful of Copper Bolts = 8 Copper Bars) merges min/max across tiers
+    mockBags[6219] = 1
+    fireCommoditySearch(2840, { { 50, 2 }, { 200, 3 }, { 500, 50 } })
+    local engPlan = assert(ns.Planner.Build("engineering", 30, 38))
+    ok(findStepTipText(engPlan, "8 AH @ 50c-5s 00c"), "merged Step 4 stepTip shows full 50c-5s 00c range across 3 tiers")
+end)
+
+test("issue #17: interleaved multi-tier intermediate and base reagent finds exact global split", function()
+    -- Tailoring 50->60 (Linen Belt needs ~11 Bolts of Linen Cloth, grey at 50):
+    -- Bolts on AH: 3 @ 120c, 5 @ 220c, 50 @ 500c
+    -- Linen Cloth on AH: 8 @ 80c (crafts 4 Bolts @ 160c each), 100 @ 150c (crafts Bolts @ 300c each)
+    -- Optimal order: 3 AH @ 120c -> 4 craft @ 160c (8 Linen @ 80c) -> remaining AH @ 220c!
+    fireCommoditySearch(2996, { { 120, 3 }, { 220, 5 }, { 500, 50 } })
+    fireCommoditySearch(2589, { { 80, 8 }, { 150, 100 } })
+
+    local plan = assert(ns.Planner.Build("tailoring", 50, 60))
+    eq(#plan.gaps, 0, "no gaps")
+    local bolts = assert(findShopRow(plan, 2996), "bought AH Bolts across 120c and 220c tiers")
+    local linen = assert(findShopRow(plan, 2589), "bought cheap Linen Cloth for 4 crafted Bolts")
+    eq(linen.ah, 8, "bought exactly the 8 cheap Linen Cloth @ 80c (not the 150c tier)")
+    eq(linen.ahCost, 640, "8 Linen Cloth @ 80c = 640c")
+    ok(bolts.ah >= 7 and bolts.ah <= 8, "bought 3 @ 120c plus 4-5 @ 220c (never touched 500c tier)")
+    eq(bolts.ahCost, 3 * 120 + (bolts.ah - 3) * 220, "exact interleaved Bolt AH cost")
+end)
+
+test("issue #17: LegacyAH auctionInfo format, full-scan replacement, and irrelevant item filtering", function()
+    -- Fire LegacyAH-formatted full scan (auctionInfo instead of replicateInfo)
+    local legacy1 = {
+        { auctionInfo = { [3] = 4, [10] = 400, [17] = 2589 } },   -- Linen Cloth: 4 @ 100c
+        { auctionInfo = { [3] = 10, [10] = 3000, [17] = 2589 } }, -- Linen Cloth: 10 @ 300c
+        { auctionInfo = { [3] = 5, [10] = 500, [17] = 4306 } },   -- Silk Cloth: 5 @ 100c
+        { auctionInfo = { [3] = 50, [10] = 500, [17] = 999999 } }, -- non-profession item
+    }
+    Auctionator.EventBus:Fire(nil, Auctionator.FullScan.Events.ScanComplete, legacy1)
+
+    local items = ns.db.ahDepth.TestRealm and ns.db.ahDepth.TestRealm.items
+    ok(items, "realm depth table created")
+    eq(items[999999], nil, "irrelevant non-profession item ignored")
+    ok(items[2589], "Linen Cloth recorded from LegacyAH auctionInfo")
+    ok(items[4306], "Silk Cloth recorded from LegacyAH auctionInfo")
+    local p, _, q = ns.Prices.AH(2589)
+    eq(p, 100, "Linen Cloth min price 100c")
+    eq(q, 14, "Linen Cloth total qty 14")
+
+    -- Second full scan without Silk Cloth replaces realm items so sold-out entries don't linger
+    local legacy2 = {
+        { auctionInfo = { [3] = 20, [10] = 4000, [17] = 2589 } }, -- Linen Cloth: 20 @ 200c
+    }
+    Auctionator.EventBus:Fire(nil, Auctionator.FullScan.Events.ScanComplete, legacy2)
+    eq(ns.db.ahDepth.TestRealm.items[4306], nil, "subsequent full scan clears items absent from scan")
+    p, _, q = ns.Prices.AH(2589)
+    eq(p, 200, "Linen Cloth updated to 200c")
+    eq(q, 20, "Linen Cloth updated to qty 20")
+end)
+
+test("issue #17: live AH search updates LastScanTime so UI.Refresh shows rescan notice", function()
+    setAH(2589, 100, 500)
+    ns.UI.Show("tailoring", 1, 21)
+    local plan = assert(ns.UI._live.tailoring)
+    eq(plan.builtAt, fakeNow, "plan builtAt recorded")
+
+    -- Later live commodity search updates depth timestamp
+    fakeNow = fakeNow + 120
+    fireCommoditySearch(2589, { { 50, 5 }, { 200, 50 } })
+    eq(ns.Prices.LastScanTime(), fakeNow, "LastScanTime reflects live search timestamp")
+
+    ns.UI.Refresh()
+    local sawNotice = false
+    for _, f in ipairs(frames) do
+        if f._shown and f.fs and stripColor(f.fs:GetText()):find("Press Re-plan to use the new prices", 1, true) then
+            sawNotice = true
+        end
+    end
+    ok(sawNotice, "UI.Refresh shows new-prices notice after live AH search")
+end)
+
+test("issue #17: Step 1 warns and offers one-click button when Auctionator replicate scan is off", function()
+    setAH(2589, 100, 500)
+    local function findDepthWarning()
+        for _, f in ipairs(frames) do
+            if f._shown and f.fs and stripColor(f.fs:GetText()):find("You have Auctionator's fast scan mode enabled.", 1, true) then
+                return f
+            end
+        end
+    end
+    local function findEnableBtn()
+        for _, f in ipairs(frames) do
+            if f._type == "Button" and isEffectivelyShown(f) and f:GetText() == "Enable slow scans" then
+                return f
+            end
+        end
+    end
+
+    -- Off on ModernAH -> warning and button shown
+    mockAucConfig.replicate_scan_3 = false
+    ns.UI.Show("tailoring", 1, 21)
+    ok(findDepthWarning() ~= nil, "Step 1 shows warning when REPLICATE_SCAN is false")
+    local btn = assert(findEnableBtn(), "Step 1 shows 'Enable slow scans' button")
+    eq(btn._kind, "primary", "enable button uses primary (white/dark-text) style")
+    eq(btn:GetHeight(), 32, "enable button matches Re-plan height")
+    local onEnter = assert(btn:GetScript("OnEnter"), "enable button has hover tooltip")
+    onEnter(btn)
+    ok(tooltipHasLine(mockTooltip, "Use alternate slower scan mode by default"),
+        "tooltip names the Auctionator Advanced setting")
+
+    -- Clicking the button enables Auctionator's setting, prints confirmation, and hides the warning
+    click(btn)
+    eq(mockAucConfig.replicate_scan_3, true, "clicking button sets REPLICATE_SCAN to true")
+    ok(hasPrint("Enabled Auctionator's alternate scan mode"), "prints confirmation message")
+    eq(findDepthWarning(), nil, "Step 1 warning disappears after enabling")
+    eq(findEnableBtn(), nil, "Step 1 enable button disappears after enabling")
+
+    -- On LegacyAH -> warning suppressed even if REPLICATE_SCAN is false
+    mockAucConfig.replicate_scan_3 = false
+    Auctionator.Constants.IsLegacyAH = true
+    ns.UI.Refresh()
+    eq(findDepthWarning(), nil, "LegacyAH does not show ModernAH replicate scan warning")
+    eq(findEnableBtn(), nil, "LegacyAH does not show enable button")
 end)
 
 -- Summary ------------------------------------------------------------------

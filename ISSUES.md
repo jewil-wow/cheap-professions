@@ -80,7 +80,7 @@ Can be bundled into a single quick cleanup branch:
 
 ## Algorithmic & Economic Improvements
 
-- [ ] **#17 Tiered AH pricing (order-book depth)** (`Core.lua`, `Scan.lua`, `Prices.lua`, `Planner.lua`, `UI.lua`)
+- [x] **#17 Tiered AH pricing (order-book depth)** (`Core.lua`, `Scan.lua`, `Prices.lua`, `Planner.lua`, `UI.lua`)
   - Currently `Prices.AH` only reads Auctionator's single lowest buyout and assumes the entire listed supply (`ahQty`) is available at that minimum price. A single cheap "bait" auction makes an expensive reagent look dirt cheap.
   - Capture per-price-tier order-book depth during Auctionator full scans (and live searches) and walk price tiers sequentially in `Planner.lua` for exact-quantity costing, hybrid AH+vendor / AH+prep-craft splits, and price-range display in `UI.lua`.
   - **Done when:** Unit tests verify tiered AH costing, bait-auction immunity in Pass 1, hybrid AH+vendor/prep splits, and graceful fallback when only flat Auctionator prices exist.
