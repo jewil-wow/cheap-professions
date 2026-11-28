@@ -215,6 +215,10 @@ D.trainerData.enchanting = {
         ["Enchanted Leather"] = 250,
         ["Enchanted Thorium Bar"] = 250,
     },
+    -- trainer spell name -> Data/Recipes.lua name
+    aliases = {
+        ["Enchanted Thorium"] = "Enchanted Thorium Bar",
+    },
 }
 
 D.trainerData.engineering = {
@@ -319,6 +323,11 @@ D.trainerData.engineering = {
         ["Plans: Inlaid Mithril Cylinder"] = "Gnomish Engineer",
         ["Recipe: Goblin Rocket Fuel"] = "Goblin Engineer",
         ["The Big One"] = "Goblin Engineer",
+    },
+    -- trainer spell name -> Data/Recipes.lua name
+    aliases = {
+        ["Goblin Rocket Fuel Recipe"] = "Recipe: Goblin Rocket Fuel",
+        ["Inlaid Mithril Cylinder Plans"] = "Plans: Inlaid Mithril Cylinder",
     },
 }
 

@@ -53,7 +53,7 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
   - Track explicitly whether the user typed a custom start skill (clear only when blanking the box or switching tabs).
   - **Done when:** Custom start skill persists across `Re-plan` clicks until cleared.
 
-- [ ] **#9 Live trainer scan lacks name aliases** (`Scan.lua`, `Tools/build_trainers.py`, `Data/TrainerData.lua`)
+- [x] **#9 Live trainer scan lacks name aliases** (`Scan.lua`, `Tools/build_trainers.py`, `Data/TrainerData.lua`)
   - Trainer windows display spell names (e.g. *Enchanted Thorium*) while `Data/Recipes.lua` stores output item names (*Enchanted Thorium Bar*). `build_trainers.py` supports `alias:`, but `Scan.Trainer()` matches `byName` directly and silently skips aliased recipes.
   - Emit the alias map into `Data/TrainerData.lua` and consult it in `Scan.Trainer()`.
   - **Done when:** `Scan.Trainer()` matches aliased trainer names cleanly in unit tests.

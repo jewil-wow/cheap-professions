@@ -2182,6 +2182,103 @@ test("issue #25: export clicks Auctionator Shopping tab before creating list whe
     Auctionator.API.v1.CreateShoppingList = origCreate
 end)
 
+-- =========================================================================
+-- Issue #9: Live trainer scan name aliases
+-- =========================================================================
+test("issue #9: Scan.Trainer matches aliased Enchanting trainer name (Enchanted Thorium)", function()
+    local bar = assert(findRecipe("enchanting", "Enchanted Thorium Bar"))
+    mockTrainerServices = {
+        { name = "Enchanted Thorium", skill = "Enchanting", rank = 250, cost = 4500 },
+    }
+    ns.Scan.Trainer()
+
+    local info = ns.db.trainer.enchanting and ns.db.trainer.enchanting[ns.RecipeKey(bar)]
+    ok(info, "Enchanted Thorium alias recorded under Enchanted Thorium Bar")
+    eq(info.skill, 250, "recorded learn level")
+    eq(info.cost, 4500, "recorded trainer fee")
+
+    local cost, how = ns.Planner.Acquisition("enchanting", bar, {}, nil)
+    eq(how, "trainer", "acquisition = trainer")
+    eq(cost, 4500, "Planner.Acquisition uses scanned trainer fee")
+
+    local learn, exact = ns.Planner.LearnLevel("enchanting", bar)
+    eq(learn, 250, "Planner.LearnLevel uses scanned trainer skill")
+    eq(exact, true, "learn level marked exact")
+end)
+
+test("issue #9: Scan.Trainer matches aliased Engineering trainer names", function()
+    local fuel = assert(findRecipe("engineering", "Recipe: Goblin Rocket Fuel"))
+    local cyl = assert(findRecipe("engineering", "Plans: Inlaid Mithril Cylinder"))
+    mockTrainerServices = {
+        { name = "Goblin Rocket Fuel Recipe", skill = "Engineering", rank = 205, cost = 2000 },
+        { name = "Inlaid Mithril Cylinder Plans", skill = "Engineering", rank = 205, cost = 2500 },
+    }
+    ns.Scan.Trainer()
+
+    local infoFuel = ns.db.trainer.engineering and ns.db.trainer.engineering[ns.RecipeKey(fuel)]
+    local infoCyl = ns.db.trainer.engineering and ns.db.trainer.engineering[ns.RecipeKey(cyl)]
+    ok(infoFuel, "Goblin Rocket Fuel Recipe recorded under Recipe: Goblin Rocket Fuel")
+    ok(infoCyl, "Inlaid Mithril Cylinder Plans recorded under Plans: Inlaid Mithril Cylinder")
+    eq(infoFuel.skill, 205, "Goblin Rocket Fuel learn level")
+    eq(infoFuel.cost, 2000, "Goblin Rocket Fuel trainer fee")
+    eq(infoCyl.skill, 205, "Inlaid Mithril Cylinder learn level")
+    eq(infoCyl.cost, 2500, "Inlaid Mithril Cylinder trainer fee")
+
+    local learnFuel, exactFuel = ns.Planner.LearnLevel("engineering", fuel)
+    eq(learnFuel, 205, "LearnLevel for Recipe: Goblin Rocket Fuel")
+    eq(exactFuel, true, "exact learn level")
+end)
+
+test("issue #9: Scan.Trainer alias matching is case-insensitive and TrainerData aliases resolve cleanly", function()
+    local bar = assert(findRecipe("enchanting", "Enchanted Thorium Bar"))
+    mockTrainerServices = {
+        { name = "enchanted thorium", skill = "Enchanting", rank = 255, cost = 5000 },
+    }
+    ns.Scan.Trainer()
+
+    local info = ns.db.trainer.enchanting and ns.db.trainer.enchanting[ns.RecipeKey(bar)]
+    ok(info, "lowercase alias matched Enchanted Thorium Bar")
+    eq(info.skill, 255, "recorded skill from lowercase alias")
+    eq(info.cost, 5000, "recorded cost from lowercase alias")
+
+    ok(ns.Data.trainerData.enchanting and ns.Data.trainerData.enchanting.aliases,
+        "enchanting TrainerData exports aliases table")
+    ok(ns.Data.trainerData.engineering and ns.Data.trainerData.engineering.aliases,
+        "engineering TrainerData exports aliases table")
+    for prof, td in pairs(ns.Data.trainerData) do
+        if td.aliases then
+            local byName = ns.Scan.Index(prof).byName
+            for alias, target in pairs(td.aliases) do
+                ok(byName[target:lower()],
+                    prof .. ": alias " .. tostring(alias) .. " target " .. tostring(target) .. " exists in Recipes.lua")
+            end
+        end
+    end
+end)
+
+test("issue #9: Scan.Trainer falls back to unambiguous item link for unaliased trainer names", function()
+    -- Gold Bar (3577) is taught as "Transmute: Iron to Gold" and has no alias entry in TrainerData.
+    local gold = assert(findRecipe("alchemy", "Gold Bar"))
+    local fireToEarth = assert(findRecipeByBook("alchemy", 13483))
+    local lifeToEarth = assert(findRecipeByBook("alchemy", 13488))
+
+    mockTrainerServices = {
+        -- Unambiguous item link: should match Gold Bar even without a static alias
+        { name = "Transmute: Iron to Gold", skill = "Alchemy", rank = 225, cost = 3500, link = "|Hitem:3577|h[Gold Bar]|h" },
+        -- Ambiguous item link (2 recipes make Essence of Earth 7076): must NOT guess
+        { name = "Transmute: Unknown to Earth", skill = "Alchemy", rank = 275, cost = 9000, link = "|Hitem:7076|h[Essence of Earth]|h" },
+    }
+    ns.Scan.Trainer()
+
+    local infoGold = ns.db.trainer.alchemy and ns.db.trainer.alchemy[ns.RecipeKey(gold)]
+    ok(infoGold, "unaliased service matched via unambiguous item link")
+    eq(infoGold.skill, 225, "recorded skill via item link")
+    eq(infoGold.cost, 3500, "recorded cost via item link")
+
+    eq(ns.db.trainer.alchemy[ns.RecipeKey(fireToEarth)], nil, "ambiguous item link did not guess Fire->Earth")
+    eq(ns.db.trainer.alchemy[ns.RecipeKey(lifeToEarth)], nil, "ambiguous item link did not guess Life->Earth")
+end)
+
 -- Summary ------------------------------------------------------------------
 local elapsed = os.clock() * 1000
 realPrint(("\n%d passed, %d failed%s (%.0f ms)"):format(

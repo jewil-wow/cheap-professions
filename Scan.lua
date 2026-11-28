@@ -101,12 +101,39 @@ ns.On("TRADE_SKILL_SHOW", scanSoon)
 ns.On("TRADE_SKILL_LIST_UPDATE", scanSoon)
 ns.On("NEW_RECIPE_LEARNED", scanSoon)
 
+local function trainerAlias(prof, lowerName)
+    local td = ns.Data.trainerData and ns.Data.trainerData[prof]
+    if not (td and td.aliases) then return end
+    if not td.aliasesLower then
+        td.aliasesLower = {}
+        for alias, target in pairs(td.aliases) do
+            td.aliasesLower[alias:lower()] = target:lower()
+        end
+    end
+    return td.aliasesLower[lowerName]
+end
+
+local function trainerItemID(i)
+    if not GetTrainerServiceItemLink then return end
+    local link = GetTrainerServiceItemLink(i)
+    return link and tonumber(link:match("item:(%d+)"))
+end
+
 local function trainerMatches(prof, i, name)
-    local list = Scan.Index(prof).byName[name:lower()]
-    if not list then return end
-    if #list > 1 and GetTrainerServiceItemLink then
-        local link = GetTrainerServiceItemLink(i)
-        local itemID = link and tonumber(link:match("item:(%d+)"))
+    local ix = Scan.Index(prof)
+    local lower = name:lower()
+    local list = ix.byName[lower]
+    if not list then
+        local alias = trainerAlias(prof, lower)
+        if alias then list = ix.byName[alias] end
+    end
+    if not list then
+        local itemID = trainerItemID(i)
+        local rec = itemID and onlyOne(ix.byItem[itemID])
+        return rec and { rec } or nil
+    end
+    if #list > 1 then
+        local itemID = trainerItemID(i)
         if itemID then
             local matched = {}
             for _, rec in ipairs(list) do
