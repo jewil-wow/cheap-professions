@@ -130,8 +130,9 @@ Can be bundled into a single quick cleanup branch:
 - [ ] **#30 Support First Aid & Mining (Smelting)** (`Tools/build_recipes.py`, `Core.lua`, `Data/`)
   - Both can be leveled largely or completely from AH materials.
 
-- [ ] **#31 Racial profession bonuses & skill caps > 300** (`Core.lua`, `Planner.lua`)
+- [x] **#31 Racial profession bonuses & skill caps > 300 — N/A** (`Core.lua`, `Planner.lua`)
   - Handle Gnome +15 Engineering (315 cap) and `skillModifier` from `GetProfessionInfo`.
+  - **N/A for WoW: Forever:** There are no racial profession skill bonuses or skill caps above 300 in Forever (Gnome *Engineering Specialization* and Tauren *Cultivation* were reworked).
 
 - [ ] **#32 Faction filtering & crafting-station warnings** (`Data/`, `Planner.lua`, `UI.lua`)
   - Filter Alliance/Horde-only recipes via `UnitFactionGroup`; warn when a recipe requires a Black Forge/Anvil (BRD), Alchemy Lab, Moonwell, or Cooking Fire.
