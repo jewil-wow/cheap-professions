@@ -102,7 +102,7 @@ Can be bundled into a single quick cleanup branch:
 - [x] **#22 Cheapest `Ctx:Maker` & deeper craft chains (`MAX_DEPTH > 2`)** (`Planner.lua`)
   - `Ctx:Maker` picks the lowest learn-level recipe instead of the cheapest one when multiple recipes produce the same item, and `MAX_DEPTH = 2` cuts off 3-step Engineering component chains.
 
-- [ ] **#23 Pass 1 bag awareness & Pass 2 pattern profitability verification** (`Planner.lua`)
+- [x] **#23 Pass 1 bag awareness & Pass 2 pattern profitability verification** (`Planner.lua`)
   - Pass 1 ignores reagents already in bags/bank (so it won't buy a cheap pattern that burns free bank mats) and never considers buying a grey recipe for cheap prep crafts.
 
 - [ ] **#24 AH deposit fees & BoP check on `ahSell`** (`Prices.lua`, `Core.lua`)

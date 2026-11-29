@@ -2864,8 +2864,11 @@ end)
 
 local function withTempProf(key, recipes, fn)
     ns.Data.recipes[key] = recipes
+    local prevName = ns.PROF_NAMES[key]
+    if not prevName then ns.PROF_NAMES[key] = key end
     local success, err = pcall(fn)
     ns.Data.recipes[key] = nil
+    ns.PROF_NAMES[key] = prevName
     if not success then error(err, 0) end
 end
 
@@ -2998,6 +3001,285 @@ test("issue #22: deep Leatherworking prep chain (depth 5) and crafting cycle ter
         local planOk = assert(ns.Planner.Build("test_cycle", 50, 51))
         eq(#planOk.gaps, 0, "cycle with one priced node resolves cleanly")
         eq(planOk.totals.ah, 50, "crafts X from AH Y for 50c")
+    end)
+end)
+
+test("issue #23: Pass 1 buys cheap pattern that uses free bagged reagents and respects useBags", function()
+    local recFree   = { n = "Free Craft",      i = 91008, sp = 991001, src = "a", k = { 1, 20, 25, 30 }, rg = { 91001, 1 } }
+    local recBagPat = { n = "Bag Mat Pattern", i = 91009, sp = 991002, src = "b", book = 91010, k = { 1, 20, 25, 30 }, rg = { 91002, 1 } }
+
+    withTempProf("test_p1_bags", { recFree, recBagPat }, function()
+        setAH(91001, 500, 100)  -- baseline reagent: 10 x 500c = 5000c
+        setAH(91002, 1000, 100) -- expensive on AH, so unprofitable without bags
+        setAH(91010, 400, 1)    -- cheap pattern book (400c)
+        mockBags[91002] = 10    -- 10 free units sitting in bags/bank
+
+        -- (a) With useBags=true, Pass 1 buys recBagPat to burn free bagged mats (400c vs 5000c)
+        ns.db.opts.useBags = true
+        local planBags = assert(ns.Planner.Build("test_p1_bags", 1, 11))
+        eq(#planBags.gaps, 0, "no gaps")
+        local bought = false
+        for _, a in ipairs(planBags.acquire) do
+            if a.rec == recBagPat and a.how == "AH" then bought = true end
+        end
+        ok(bought, "Pass 1 buys cheap pattern that burns free bagged mats")
+        eq(planBags.totals.ah, 0, "spent 0c on AH materials")
+        eq(planBags.totals.recipes, 400, "spent 400c on pattern")
+        eq(planBags.totals.net, 400, "total net cost is 400c instead of 5000c")
+
+        -- (b) Bagged reagent not listed on AH at all: still buys pattern using bagged supply
+        mockAucPrice[91002], mockAucQty[91002] = nil, nil
+        local planUnlisted = assert(ns.Planner.Build("test_p1_bags", 1, 11))
+        eq(#planUnlisted.gaps, 0, "no gaps with unlisted bagged reagent")
+        eq(planUnlisted.totals.net, 400, "buys pattern and uses unlisted bagged reagent for 400c")
+
+        -- (c) With useBags=false, Pass 1 ignores bags and skips recBagPat
+        setAH(91002, 1000, 100)
+        ns.db.opts.useBags = false
+        local planOff = assert(ns.Planner.Build("test_p1_bags", 1, 11))
+        for _, a in ipairs(planOff.acquire) do
+            ok(a.rec ~= recBagPat, "must not buy bag-dependent pattern when useBags=false")
+        end
+        eq(planOff.totals.net, 5000, "uses free recipe when useBags=false")
+
+        -- (d) Insufficient bagged qty (1 unit saves 500c < 800c book): must not buy
+        ns.db.opts.useBags = true
+        mockBags[91002] = 1
+        setAH(91010, 800, 1)
+        local planTooFew = assert(ns.Planner.Build("test_p1_bags", 1, 11))
+        for _, a in ipairs(planTooFew.acquire) do
+            ok(a.rec ~= recBagPat, "must not buy pattern when bagged supply saves less than book cost")
+        end
+        eq(planTooFew.totals.net, 5000, "keeps free recipe when bagged savings < book cost")
+    end)
+end)
+
+test("issue #23: Pass 1 buys grey AH pattern and paid trainer recipe for cheap prep crafts", function()
+    -- Intermediate 91020 is grey at skill 50 (k[4]=40); Leveling Craft at 50->60 needs 10x 91020.
+    local recGreyBook = { n = "Grey Prep Book",    i = 91020, sp = 991020, src = "b", book = 91021, k = { 10, 20, 30, 40 }, rg = { 91022, 1 } }
+    local recLevel    = { n = "High Level Craft",  i = 91029, sp = 991029, src = "a", k = { 50, 70, 80, 90 }, rg = { 91020, 1 } }
+
+    withTempProf("test_grey_prep_book", { recGreyBook, recLevel }, function()
+        setAH(91020, 500, 100) -- expensive intermediate on AH: 10 x 500c = 5000c
+        setAH(91022, 50, 100)  -- cheap base mat: 10 x 50c = 500c
+        setAH(91021, 300, 1)   -- grey pattern book: 300c (total 800c vs 5000c)
+
+        -- (a) Profitable grey AH pattern for prep crafts
+        local plan = assert(ns.Planner.Build("test_grey_prep_book", 50, 60))
+        eq(#plan.gaps, 0, "no gaps")
+        local boughtBook = false
+        for _, a in ipairs(plan.acquire) do
+            if a.rec == recGreyBook and a.how == "AH" then boughtBook = true end
+        end
+        ok(boughtBook, "Pass 1 buys grey pattern for cheap prep crafts")
+        eq(findShopRow(plan, 91020), nil, "did not buy expensive intermediate on AH")
+        eq(assert(findShopRow(plan, 91022), "bought cheap base mat").ah, 10, "bought 10 base mats")
+        eq(plan.totals.net, 800, "net cost = 300c book + 500c base mats = 800c")
+
+        -- (b) Overpriced grey pattern (10000c > 4500c savings): skipped, buys intermediate on AH
+        setAH(91021, 10000, 1)
+        local planSkip = assert(ns.Planner.Build("test_grey_prep_book", 50, 60))
+        for _, a in ipairs(planSkip.acquire) do
+            ok(a.rec ~= recGreyBook, "skips overpriced grey prep pattern")
+        end
+        eq(planSkip.totals.net, 5000, "buys intermediate directly on AH for 5000c")
+    end)
+
+    -- (c) Grey trainer recipe with a recorded non-zero trainer fee
+    local recGreyTrainer = { n = "Grey Trainer Prep", i = 91025, sp = 991025, src = "t", k = { 10, 20, 30, 40 }, rg = { 91026, 1 } }
+    local recLevelT      = { n = "High Level Craft T", i = 91028, sp = 991028, src = "a", k = { 50, 70, 80, 90 }, rg = { 91025, 1 } }
+
+    withTempProf("test_grey_prep_trainer", { recGreyTrainer, recLevelT }, function()
+        ns.db.trainer.test_grey_prep_trainer = {
+            [ns.RecipeKey(recGreyTrainer)] = { skill = 10, cost = 200 },
+        }
+        setAH(91025, 500, 100)
+        setAH(91026, 50, 100)
+
+        local planT = assert(ns.Planner.Build("test_grey_prep_trainer", 50, 60))
+        eq(#planT.gaps, 0, "no gaps")
+        local trained = false
+        for _, a in ipairs(planT.acquire) do
+            if a.rec == recGreyTrainer and a.how == "trainer" and a.cost == 200 then trained = true end
+        end
+        ok(trained, "buys grey trainer recipe with non-zero fee for cheap prep crafts")
+        eq(planT.totals.net, 700, "net cost = 200c trainer fee + 500c base mats = 700c")
+    end)
+end)
+
+test("issue #23: Pass 2 verifies pattern profitability and drops patterns that lose money after stock reuse", function()
+    -- Skills 1->19:
+    --   recInter (free, orange 1..10, grey 11): makes 91030 from 91031 @ 100c (vendor sell 0c).
+    --   recUse   (free, orange 11..18): needs 8x 91030.
+    --   recPaid  (book 150c, orange 1..10, grey 11): uses 91033 @ 60c.
+    -- Pass 1 ignores stock reuse so recPaid looks like it saves 10*(100-60) = 400c > 150c book.
+    -- Pass 2 crafts 8x recInter for free reuse at 1..8, leaving only 2 points (9..10) where recPaid
+    -- saves 2*40c = 80c while costing 150c -> net loss of 70c (1070c vs 1000c without recPaid).
+    local recInter = { n = "Useful Intermediate", i = 91030, sp = 991030, src = "a", k = { 1, 11, 11, 11 }, rg = { 91031, 1 } }
+    local recUse   = { n = "Consumer Craft",      i = 91039, sp = 991039, src = "a", k = { 11, 25, 30, 35 }, rg = { 91030, 1 } }
+    local recPaid  = { n = "Trap Pattern",        i = 91038, sp = 991038, src = "b", book = 91032, k = { 1, 11, 11, 11 }, rg = { 91033, 1 } }
+
+    withTempProf("test_p2_verify", { recInter, recUse, recPaid }, function()
+        setAH(91031, 100, 100)  -- recInter mat
+        setAH(91030, 1000, 100) -- intermediate overpriced on AH so crafting it is preferred
+        setAH(91033, 60, 100)   -- recPaid mat
+        setAH(91032, 150, 1)    -- recPaid book
+
+        local plan = assert(ns.Planner.Build("test_p2_verify", 1, 19))
+        eq(#plan.gaps, 0, "no gaps")
+        for _, a in ipairs(plan.acquire) do
+            ok(a.rec ~= recPaid, "Pass 2 verification must drop recPaid when stock reuse makes it unprofitable")
+        end
+        eq(plan.totals.recipes, 0, "no unprofitable pattern purchased")
+        eq(plan.totals.net, 1000, "net cost is 1000c without recPaid instead of 1070c with recPaid")
+    end)
+end)
+
+test("issue #23: Pass 1 bag awareness does not steal bagged reagents needed by later steps", function()
+    -- Bags hold 10x Item X (91041, AH = 500c).
+    -- Free F2 (1..10) uses Item Y (91042, AH = 200c) -> 2000c.
+    -- Free F1 (11..20) uses Item X (91041) -> 0c using the 10 bagged units.
+    -- Paid P1 (1..10, book 300c) uses Item X (91041): steals bags from F1, raising total from 2000c to 5300c!
+    -- Paid P2 (1..10, book 400c) uses Item Z (91043, AH = 100c): genuinely saves 600c (total 1400c).
+    local recF2 = { n = "Early Free",      i = 91048, sp = 991041, src = "a", k = { 1, 11, 11, 11 }, rg = { 91042, 1 } }
+    local recF1 = { n = "Late Bag Free",   i = 91049, sp = 991042, src = "a", k = { 11, 21, 21, 21 }, rg = { 91041, 1 } }
+    local recP1 = { n = "Bag Thief Book",  i = 91050, sp = 991043, src = "b", book = 91045, k = { 1, 11, 11, 11 }, rg = { 91041, 1 } }
+    local recP2 = { n = "Real Saver Book", i = 91051, sp = 991044, src = "b", book = 91046, k = { 1, 11, 11, 11 }, rg = { 91043, 1 } }
+
+    withTempProf("test_bag_steal", { recF2, recF1, recP1, recP2 }, function()
+        mockBags[91041] = 10
+        setAH(91041, 500, 100)
+        setAH(91042, 200, 100)
+        setAH(91043, 100, 100)
+        setAH(91045, 300, 1)
+        setAH(91046, 400, 1)
+
+        local plan = assert(ns.Planner.Build("test_bag_steal", 1, 21))
+        eq(#plan.gaps, 0, "no gaps")
+        local boughtP1, boughtP2 = false, false
+        for _, a in ipairs(plan.acquire) do
+            if a.rec == recP1 then boughtP1 = true end
+            if a.rec == recP2 then boughtP2 = true end
+        end
+        ok(not boughtP1, "must not buy bag-stealing pattern P1")
+        ok(boughtP2, "must still buy genuinely profitable pattern P2")
+        eq(plan.totals.net, 1400, "optimal net cost is 1400c (1000c Item Z + 400c P2 + 0c bagged Item X)")
+    end)
+end)
+
+test("issue #23: missed (Step 2) lists grey prep patterns & unused-bag patterns, omits bag-stealers, and keeps gap label", function()
+    -- (a) Unpriced grey prep maker appears in missed and works cleanly when ticked in planned
+    local recGreyUnpriced = { n = "Grey Prep Drop", i = 91060, sp = 991060, src = "b", book = 91061, k = { 10, 20, 30, 40 }, rg = { 91062, 1 } }
+    local recConsumer     = { n = "High Consumer",  i = 91069, sp = 991069, src = "a", k = { 50, 70, 80, 90 }, rg = { 91060, 1 } }
+
+    withTempProf("test_missed_grey", { recGreyUnpriced, recConsumer }, function()
+        setAH(91060, 500, 100) -- expensive intermediate on AH
+        setAH(91062, 50, 100)  -- cheap base mat (book 91061 unpriced)
+
+        local plan = assert(ns.Planner.Build("test_missed_grey", 50, 60))
+        local found
+        for _, m in ipairs(plan.missed) do
+            if m.rec == recGreyUnpriced then found = m end
+        end
+        ok(found, "unpriced grey prep pattern listed in plan.missed")
+        near(found.gain, 4500, 1, "grey prep pattern gain reflects 10*(500-50) = 4500c savings")
+
+        -- When player ticks it as planned, Pass 2 prep-crafts with it and includes it in acquire
+        local planned = { [ns.RecipeKey(recGreyUnpriced)] = true }
+        local planWith = assert(ns.Planner.Build("test_missed_grey", 50, 60, planned))
+        local acqPlanned = false
+        for _, a in ipairs(planWith.acquire) do
+            if a.rec == recGreyUnpriced and a.how == "planned" then acqPlanned = true end
+        end
+        ok(acqPlanned, "ticked grey prep pattern is used and recorded in plan.acquire as planned")
+        eq(planWith.totals.net, 500, "net cost drops from 5000c to 500c")
+    end)
+
+    -- (b) Unpriced pattern using unused bagged mats IS in missed; bag-stealing unpriced pattern is NOT
+    local recF2      = { n = "Early Free",     i = 91071, sp = 991071, src = "a", k = { 1, 11, 11, 11 }, rg = { 91075, 1 } }
+    local recF1      = { n = "Late Bag Free",  i = 91072, sp = 991072, src = "a", k = { 11, 21, 21, 21 }, rg = { 91076, 1 } }
+    local recThief   = { n = "Unpriced Thief", i = 91073, sp = 991073, src = "b", book = 91077, k = { 1, 11, 11, 11 }, rg = { 91076, 1 } }
+    local recUnusedB = { n = "Unused Bag Pat", i = 91074, sp = 991074, src = "b", book = 91078, k = { 1, 11, 11, 11 }, rg = { 91079, 1 } }
+
+    withTempProf("test_missed_bags", { recF2, recF1, recThief, recUnusedB }, function()
+        mockBags[91076] = 10 -- used by recF1 at 11..20
+        mockBags[91079] = 10 -- unused by baseline
+        setAH(91075, 200, 100)
+        setAH(91076, 500, 100)
+        setAH(91079, 500, 100)
+
+        local plan = assert(ns.Planner.Build("test_missed_bags", 1, 21))
+        local sawThief, sawUnused = false, false
+        for _, m in ipairs(plan.missed) do
+            if m.rec == recThief then sawThief = true end
+            if m.rec == recUnusedB then sawUnused = true end
+        end
+        ok(not sawThief, "bag-stealing unpriced pattern must not appear in plan.missed")
+        ok(sawUnused, "unpriced pattern using unused bagged mats appears in plan.missed")
+    end)
+
+    -- (c) Gap-filling unpriced pattern retains gain >= 1e9 so UI.Render shows "fills a gap"
+    local recGapFill = { n = "Gap Filler Pat", i = 91081, sp = 991081, src = "b", book = 91082, k = { 1, 11, 11, 11 }, rg = { 91083, 1 } }
+    withTempProf("test_missed_gap", { recGapFill }, function()
+        setAH(91083, 500, 100)
+        mockItemName[91082] = "Pattern: Gap Filler"
+        local plan = assert(ns.Planner.Build("test_missed_gap", 1, 5))
+        eq(#plan.gaps, 4, "4 gaps without pattern")
+        eq(#plan.missed, 1, "gap-filling pattern listed in missed")
+        ok(plan.missed[1].gain >= 1e9, "gap-filling gain stays >= 1e9 for UI 'fills a gap' label")
+        local lines = ns.UI.Render(plan)
+        local sawGapLabel = false
+        for _, l in ipairs(lines) do
+            if l.text and stripColor(l.text):find("fills a gap", 1, true) then sawGapLabel = true end
+        end
+        ok(sawGapLabel, "UI.Render displays 'fills a gap' for gap-filling missed pattern")
+    end)
+end)
+
+test("issue #23: Pass 2 pruning drops break-even patterns and handles grey prep with bagged mats", function()
+    -- (a) Break-even pattern (Pass 1 expects 200c savings vs 180c book; Pass 2 stock reuse cuts it to 180c == 180c)
+    local recBreak = { n = "Break Even Pat", i = 91092, sp = 991092, src = "b", book = 91093, k = { 1, 11, 11, 11 }, rg = { 91094, 1 } }
+    local recInter = { n = "Stock Inter", i = 91095, sp = 991095, src = "a", k = { 1, 11, 11, 11 }, rg = { 91091, 1 } }
+    local recUse1  = { n = "Use 1 Inter", i = 91096, sp = 991096, src = "a", k = { 11, 20, 25, 30 }, rg = { 91095, 1 } }
+    -- At 1..10 (10 pts), recInter costs 100c, recBreak costs 80c (saves 20c/pt). Book costs 180c.
+    -- Pass 1 thinks 10*20 = 200c > 180c -> buys recBreak.
+    -- Pass 2 uses recInter for 1 pt (reused by recUse1 at 11) and recBreak for 9 pts -> saves 9*20 = 180c == 180c book (break-even).
+    -- Pass 2 verification must drop the break-even pattern!
+    withTempProf("test_p2_breakeven", { recInter, recUse1, recBreak }, function()
+        setAH(91091, 100, 100)
+        setAH(91095, 1000, 100)
+        setAH(91094, 80, 100)
+        setAH(91093, 180, 1)
+
+        local plan = assert(ns.Planner.Build("test_p2_breakeven", 1, 12))
+        eq(#plan.gaps, 0, "no gaps")
+        for _, a in ipairs(plan.acquire) do
+            ok(a.rec ~= recBreak, "Pass 2 verification drops break-even paid pattern")
+        end
+        eq(plan.totals.recipes, 0, "0c spent on break-even pattern")
+        eq(plan.totals.net, 1000, "net cost is 1000c without break-even pattern")
+    end)
+
+    -- (b) Grey pattern that uses free bagged base mats to craft an expensive intermediate
+    local recGreyBag = { n = "Grey Bag Prep",  i = 91100, sp = 991100, src = "b", book = 91101, k = { 10, 20, 30, 40 }, rg = { 91102, 1 } }
+    local recHigh    = { n = "High Consumer2", i = 91109, sp = 991109, src = "a", k = { 50, 70, 80, 90 }, rg = { 91100, 1 } }
+
+    withTempProf("test_grey_bag_prep", { recGreyBag, recHigh }, function()
+        setAH(91100, 500, 100) -- expensive intermediate on AH
+        setAH(91102, 900, 100) -- base mat pricier than intermediate on AH, so unprofitable without bags!
+        setAH(91101, 400, 1)   -- cheap grey pattern book
+        mockBags[91102] = 10   -- 10 free base mats in bags
+
+        local plan = assert(ns.Planner.Build("test_grey_bag_prep", 50, 60))
+        eq(#plan.gaps, 0, "no gaps")
+        local bought = false
+        for _, a in ipairs(plan.acquire) do
+            if a.rec == recGreyBag and a.how == "AH" then bought = true end
+        end
+        ok(bought, "Pass 1 buys grey prep pattern that burns free bagged base mats")
+        eq(plan.totals.ah, 0, "0c AH materials")
+        eq(plan.totals.recipes, 400, "400c grey prep book")
+        eq(plan.totals.net, 400, "net cost = 400c instead of 5000c")
     end)
 end)
 

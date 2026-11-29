@@ -3,10 +3,10 @@
 -- Expected crafts for one skill point with recipe r at skill s = 1 / chance(r, s), where
 -- chance is 1 below yellow, (grey - s) / (grey - yellow) between yellow and grey, 0 at grey.
 --
--- Pass 1 (which recipes to acquire): with unlimited supply, start from the free recipes
--- (known, automatic, trainer) and repeatedly add the purchasable recipe (pattern from
--- AH/vendor, or a trainer fee) that saves the most over the whole path, while it saves more
--- than it costs.
+-- Pass 1 (which recipes to acquire): using bags and tiered AH supply, start from the free
+-- recipes (known, automatic, trainer) and repeatedly add the purchasable recipe (pattern
+-- from AH/vendor, or a trainer fee — including grey intermediate makers for prep crafts)
+-- that saves the most over the whole path, while it saves more than it costs.
 --
 -- Pass 2 (allocation): walk skill points in order and pick the cheapest recipe given what
 -- has been used so far.
@@ -20,7 +20,9 @@
 --   * If stock runs short, the intermediate is crafted right before the step that needs it
 --     ("prep" crafts, no skill-ups counted).
 --   * Future need depends on the plan itself, so allocation runs a few times, each using the
---     previous run's usage, and the cheapest result is kept.
+--     previous run's usage, and the cheapest result is kept. Finally, paid recipes picked by
+--     Pass 1 are verified against full Pass 2 economics and pruned if dropping them lowers
+--     or ties net cost.
 local _, ns = ...
 
 local Planner = {}
@@ -335,20 +337,18 @@ end
 -- Cheapest current marginal tranche (unitPrice, availableQty) for obtaining `item`.
 function Ctx:NextReagentTranche(item, s, depth)
     local st = self:Supply(item)
-    if not self.pass1 then
-        local stockLeft = st.stock - st.usedStock
-        if stockLeft > 1e-9 then
-            if self.demand then
-                local surplus = math.max(0, stockLeft - self:FutureNeed(item, s))
-                if surplus > 1e-9 then return 0, surplus end
-                local repl = self:UnitCost(item, s, depth, stockLeft)
-                return repl < INF and repl or 0, stockLeft
-            end
-            return 0, stockLeft
+    local stockLeft = st.stock - st.usedStock
+    if stockLeft > 1e-9 then
+        if self.demand then
+            local surplus = math.max(0, stockLeft - self:FutureNeed(item, s))
+            if surplus > 1e-9 then return 0, surplus end
+            local repl = self:UnitCost(item, s, depth, stockLeft)
+            return repl < INF and repl or 0, stockLeft
         end
-        local bagsLeft = st.bags - st.usedBags
-        if bagsLeft > 1e-9 then return 0, bagsLeft end
+        return 0, stockLeft
     end
+    local bagsLeft = st.bags - st.usedBags
+    if bagsLeft > 1e-9 then return 0, bagsLeft end
     local buyP, buyAvail = nextBuyTranche(st, st.usedAH)
     if depth < MAX_DEPTH and not self.visiting[item] then
         local craftP, craftAvail = self:BestCraftTranche(item, s, depth)
@@ -379,10 +379,7 @@ end
 -- reagents in the same craft see reduced supply; callers revert self.undo after evaluating.
 function Ctx:ReagentCost(item, qty, s, depth, commit)
     local st = self:Supply(item)
-    local fromStock, fromBags = 0, 0
-    if not self.pass1 then
-        fromStock, fromBags = freeSplit(st, qty)
-    end
+    local fromStock, fromBags = freeSplit(st, qty)
     local rest = qty - fromStock - fromBags
     local stockBefore = st.usedStock
 
@@ -739,10 +736,9 @@ function Planner.Build(prof, startSkill, target, planned)
     end
 
     -- Pass 1: free recipes give the baseline; add paid recipes while they save more than they cost.
-    -- Evaluates AH price tiers sequentially (ignoring bags/stock so inventory does not skew pattern
-    -- choices) so thin "bait" auctions cannot fool Pass 1.
-    ctx.pass1 = true
-
+    -- Evaluates bags (when useBags is enabled) and AH price tiers sequentially so thin "bait"
+    -- auctions cannot fool Pass 1 and free bagged reagents can justify cheap patterns. Also
+    -- considers paid/grey intermediate makers that lower prep-craft costs.
     local function evalPass1(rec, s, keepUsage)
         local ch = Planner.Chance(rec, s)
         if ch <= 0 then return INF end
@@ -762,8 +758,25 @@ function Planner.Build(prof, startSkill, target, planned)
         return mats - credit
     end
 
+    -- Track which items are consumed as reagents and reverse maker edges for prep-craft screening.
+    local usedAsReagent, usedByMaker = {}, {}
+    for _, rec in ipairs(recipes) do
+        local rg = rec.rg
+        for j = 1, #rg, 2 do
+            local item = rg[j]
+            usedAsReagent[item] = true
+            if rec.i then
+                local list = usedByMaker[item]
+                if not list then list = {}; usedByMaker[item] = list end
+                list[#list + 1] = rec
+            end
+        end
+    end
+
     local allowedList, paid, unpriced = {}, {}, {}
+    local isCandidate = {}
     for _, rec in ipairs(candidates) do
+        isCandidate[rec] = true
         if ctx.allowed[rec] then
             allowedList[#allowedList + 1] = rec
         elseif ctx.acq[rec] then
@@ -772,10 +785,22 @@ function Planner.Build(prof, startSkill, target, planned)
             unpriced[#unpriced + 1] = rec
         end
     end
+    -- Include grey intermediate makers so Pass 1 can buy (or flag in missed) patterns/trainer
+    -- recipes that make prep crafts cheaper even when they give no direct skill-ups.
+    for _, rec in ipairs(recipes) do
+        if not isCandidate[rec] and not ctx.allowed[rec]
+            and rec.i and usedAsReagent[rec.i] and ctx.learn[rec] < target then
+            if ctx.acq[rec] then
+                paid[#paid + 1] = rec
+            elseif ctx.acqHow[rec] == "unpriced" or ctx.acqHow[rec] == "special" or ctx.acqHow[rec] == "spec" then
+                unpriced[#unpriced + 1] = rec
+            end
+        end
+    end
 
-    local best = {}
-    local function buildBest()
+    local function buildBest(collectLimited)
         local baseMark = ctx.undoTop
+        local b, total, gaps = {}, 0, 0
         for s = startSkill, target - 1 do
             local pick, pickCost
             for _, rec in ipairs(allowedList) do
@@ -784,46 +809,150 @@ function Planner.Build(prof, startSkill, target, planned)
                     if c < INF and (not pickCost or c < pickCost) then pick, pickCost = rec, c end
                 end
             end
-            best[s] = pickCost or INF
-            if pick then evalPass1(pick, s, true) end
+            if pick then
+                b[s] = pickCost
+                total = total + pickCost
+                evalPass1(pick, s, true)
+            else
+                b[s] = INF
+                gaps = gaps + 1
+            end
+        end
+        local limited
+        if collectLimited then
+            limited = {}
+            for item, st in pairs(ctx.supply) do
+                if st.usedBags > 1e-9
+                    or (st.usedAH > 1e-9 and ((st.tiers and #st.tiers > 2) or st.ahQty < INF)) then
+                    limited[item] = true
+                end
+            end
         end
         ctx:RevertUsage(baseMark)
+        return b, total, gaps, limited
     end
 
-    local BIG = 1e9 -- value of covering a skill point that nothing else covers
+    -- Whether any currently-allowed leveling recipe transitively depends on `item`.
+    local function hasDependentAllowed(item)
+        local affected = { [item] = true }
+        local queue = { item }
+        local head = 1
+        while head <= #queue do
+            local u = queue[head]
+            head = head + 1
+            local makers = usedByMaker[u]
+            if makers then
+                for _, m in ipairs(makers) do
+                    if ctx.allowed[m] and m.i and not affected[m.i] then
+                        affected[m.i] = true
+                        queue[#queue + 1] = m.i
+                    end
+                end
+            end
+        end
+        for _, r in ipairs(allowedList) do
+            local rg = r.rg
+            for j = 1, #rg, 2 do
+                if affected[rg[j]] then return true end
+            end
+        end
+        return false
+    end
+
+    local best, baseCost, baseGaps = buildBest()
+
+    -- Value of covering a skill point that nothing else covers.
+    -- 2 * BIG ensures (gapDiff * 2 * BIG - cost) stays >= 1e9 for UI.lua's "fills a gap" threshold
+    -- while still preferring cheaper gap-filling recipes.
+    local BIG = 1e9
+    local function fullGainOf(rec)
+        local wasAllowed = ctx.allowed[rec]
+        ctx.allowed[rec] = true
+        if isCandidate[rec] then allowedList[#allowedList + 1] = rec end
+        local newBest, newCost, newGaps = buildBest()
+        if isCandidate[rec] then allowedList[#allowedList] = nil end
+        ctx.allowed[rec] = wasAllowed
+        local gain = (baseGaps - newGaps) * (2 * BIG) + (baseCost - newCost)
+        return gain, newBest, newCost, newGaps
+    end
+
+    -- Fast screener for how much `rec` could save over `best`. For intermediate makers with
+    -- active dependents, evaluates the full Pass 1 path directly so prep savings and shared
+    -- supply are exact. Returns gain, isExact, [newBest, newCost, newGaps].
     local function savingsOf(rec)
+        if rec.i and usedAsReagent[rec.i] then
+            if hasDependentAllowed(rec.i) then
+                local g, nb, nc, ng = fullGainOf(rec)
+                return g, true, nb, nc, ng
+            end
+            if not isCandidate[rec] then return 0, true end
+        end
         local from = math.max(startSkill, ctx.learn[rec])
         local to = math.min(target - 1, rec.k[4] - 1)
-        if from > to then return 0 end
+        if from > to then return 0, false end
         local candMark = ctx.undoTop
         local total = 0
         for s = from, to do
             local stepMark = ctx.undoTop
             local c = evalPass1(rec, s, true)
             if c < best[s] then
-                if best[s] == INF then total = total + BIG
+                if best[s] == INF then total = total + (2 * BIG - c)
                 else total = total + (best[s] - c) end
             else
                 ctx:RevertUsage(stepMark)
             end
         end
         ctx:RevertUsage(candMark)
-        return total
+        return total, false
     end
 
-    buildBest()
+    local pass1Picked = {}
+    local rejected = {}
     while true do
-        local pick, pickGain
+        local screened = {}
         for _, rec in ipairs(paid) do
-            if not ctx.allowed[rec] then
-                local gain = savingsOf(rec) - ctx.acq[rec]
-                if gain > 0 and (not pickGain or gain > pickGain) then pick, pickGain = rec, gain end
+            if not ctx.allowed[rec] and not rejected[rec] then
+                local sav, exact, nb, nc, ng = savingsOf(rec)
+                local estGain = sav - ctx.acq[rec]
+                if estGain > 1e-6 then
+                    screened[#screened + 1] = {
+                        rec = rec, estGain = estGain, exact = exact,
+                        newBest = nb, newCost = nc, newGaps = ng,
+                    }
+                end
             end
         end
-        if not pick then break end
-        ctx.allowed[pick] = true
-        allowedList[#allowedList + 1] = pick
-        buildBest()
+        if #screened == 0 then break end
+        table.sort(screened, function(a, b) return a.estGain > b.estGain end)
+
+        -- Verify top screened candidates against the full Pass 1 path so bag/tier stealing
+        -- cannot cause Pass 1 to buy a recipe that hurts later steps.
+        local bestPick, bestActualGain, bestNewBest, bestNewCost, bestNewGaps
+        for _, entry in ipairs(screened) do
+            if bestActualGain and entry.estGain <= bestActualGain + 1e-6 then break end
+            local actualGain, nb, nc, ng
+            if entry.exact then
+                actualGain, nb, nc, ng = entry.estGain, entry.newBest, entry.newCost, entry.newGaps
+            else
+                local g
+                g, nb, nc, ng = fullGainOf(entry.rec)
+                actualGain = g - ctx.acq[entry.rec]
+            end
+            if actualGain > 1e-6 then
+                if not bestActualGain or actualGain > bestActualGain then
+                    bestPick, bestActualGain = entry.rec, actualGain
+                    bestNewBest, bestNewCost, bestNewGaps = nb, nc, ng
+                end
+            else
+                rejected[entry.rec] = true
+            end
+        end
+        if not bestPick then break end
+        ctx.allowed[bestPick] = true
+        pass1Picked[bestPick] = true
+        if isCandidate[bestPick] then allowedList[#allowedList + 1] = bestPick end
+        best, baseCost, baseGaps = bestNewBest, bestNewCost, bestNewGaps
+        rejected = {}
     end
 
     -- Tools with a craft window (e.g. orange range) are placed at the costliest skill point
@@ -845,13 +974,48 @@ function Planner.Build(prof, startSkill, target, planned)
     table.sort(tools, function(a, b) return a.at < b.at end)
 
     -- Unpriced patterns that would have helped, if you can find them.
+    local _, _, _, baseLimited = buildBest(true)
+    local hasBaseLimited = next(baseLimited) ~= nil
+    local function itemTouchesLimited(item, seen)
+        if baseLimited[item] then return true end
+        if seen[item] then return false end
+        seen[item] = true
+        local makers = ctx.makers[item]
+        if makers then
+            for _, m in ipairs(makers) do
+                if ctx.allowed[m] then
+                    local rg = m.rg
+                    for j = 1, #rg, 2 do
+                        if itemTouchesLimited(rg[j], seen) then return true end
+                    end
+                end
+            end
+        end
+        return false
+    end
+    local function recTouchesLimited(rec)
+        if not hasBaseLimited then return false end
+        local seen = {}
+        local rg = rec.rg
+        for j = 1, #rg, 2 do
+            if itemTouchesLimited(rg[j], seen) then return true end
+        end
+        return false
+    end
+
     local missed = {}
     for _, rec in ipairs(unpriced) do
-        local gain = savingsOf(rec)
-        if gain > 0 then table.insert(missed, { rec = rec, gain = gain }) end
+        local gain, exact = savingsOf(rec)
+        if gain > 1e-6 then
+            if not exact and recTouchesLimited(rec) then
+                gain = fullGainOf(rec)
+            end
+            if gain > 1e-6 then
+                table.insert(missed, { rec = rec, gain = gain })
+            end
+        end
     end
     table.sort(missed, function(a, b) return a.gain > b.gain end)
-    ctx.pass1 = false
 
     -- Pass 2: allocate skill points.
     local usable = {}
@@ -865,7 +1029,7 @@ function Planner.Build(prof, startSkill, target, planned)
         for _, st in pairs(ctx.supply) do resetUsage(st) end
         ctx.undoTop = 0
         ctx.demand, ctx.consumed = demand, {}
-        ctx.prepTotal, ctx.prepRec = {}, {}
+        ctx.prepTotal, ctx.prepRec, ctx.prepSpent = {}, {}, 0
 
         local steps, gaps, used, madeTotal = {}, {}, {}, {}
         local toolsOut = {}
@@ -878,7 +1042,7 @@ function Planner.Build(prof, startSkill, target, planned)
         local function bestAt(s)
             local pick, pickCost
             for _, rec in ipairs(usable) do
-                if ctx.learn[rec] <= s and rec.k[4] > s then
+                if ctx.allowed[rec] and ctx.learn[rec] <= s and rec.k[4] > s then
                     local c, _, mats = ctx:PointCost(rec, s, false)
                     if c < INF and avoidGreen and isGreen(rec, s) then c = mats end
                     if c < INF and (not pickCost or c < pickCost) then pick, pickCost = rec, c end
@@ -1167,14 +1331,86 @@ function Planner.Build(prof, startSkill, target, planned)
         return demand
     end
 
-    local plan, demand
-    for _ = 1, ITERATIONS do
-        local run = allocate(demand)
-        if not plan or #run.gaps < #plan.gaps
-            or (#run.gaps == #plan.gaps and run.totals.net < plan.totals.net - 1) then
-            plan = run
+    local function sameDemand(a, b)
+        if a == b then return true end
+        local aEmpty = not a or next(a) == nil
+        local bEmpty = not b or next(b) == nil
+        if aEmpty and bEmpty then return true end
+        if aEmpty or bEmpty then return false end
+        for item, da in pairs(a) do
+            local db = b[item]
+            if not db then return false end
+            for s, v in pairs(da) do
+                if math.abs(v - (db[s] or 0)) > 1e-6 then return false end
+            end
+            for s in pairs(db) do
+                if da[s] == nil and math.abs(db[s]) > 1e-6 then return false end
+            end
         end
-        demand = toDemand(run.consumed)
+        for item in pairs(b) do
+            if a[item] == nil then return false end
+        end
+        return true
+    end
+
+    local function runPass2()
+        local bestPlan, demand
+        for iter = 1, ITERATIONS do
+            local run = allocate(demand)
+            if not bestPlan or #run.gaps < #bestPlan.gaps
+                or (#run.gaps == #bestPlan.gaps and run.totals.net < bestPlan.totals.net - 1) then
+                bestPlan = run
+            end
+            if iter < ITERATIONS then
+                local nextDemand = toDemand(run.consumed)
+                if sameDemand(nextDemand, demand) then break end
+                demand = nextDemand
+            end
+        end
+        return bestPlan
+    end
+
+    -- Verify Pass 1 paid recipes under full Pass 2 economics (stock reuse, prep skill-ups,
+    -- tools, integer shopping rounding) and prune any whose removal lowers or ties net cost.
+    -- Tests least-used patterns first and accepts profitable drops immediately, looping until
+    -- every remaining Pass 1 recipe in plan.acquire has been verified against the final plan.
+    local plan = runPass2()
+    local verified = {}
+    while true do
+        local stepPoints = {}
+        for _, st in ipairs(plan.steps) do
+            stepPoints[st.rec] = (stepPoints[st.rec] or 0) + math.max(1, (st.to or st.from) - st.from)
+        end
+        local toCheck = {}
+        for _, a in ipairs(plan.acquire) do
+            local rec = a.rec
+            if pass1Picked[rec] and not verified[rec] then
+                toCheck[#toCheck + 1] = rec
+            end
+        end
+        if #toCheck == 0 then break end
+        table.sort(toCheck, function(a, b)
+            local pa, pb = stepPoints[a] or 0, stepPoints[b] or 0
+            if pa ~= pb then return pa < pb end
+            return (ctx.acq[a] or 0) > (ctx.acq[b] or 0)
+        end)
+        local dropped = false
+        for _, rec in ipairs(toCheck) do
+            ctx.allowed[rec] = nil
+            local alt = runPass2()
+            local better = #alt.gaps < #plan.gaps
+                or (#alt.gaps == #plan.gaps and alt.totals.net <= plan.totals.net + 1e-6)
+            if better then
+                plan = alt
+                verified = {}
+                dropped = true
+                break
+            else
+                ctx.allowed[rec] = true
+                verified[rec] = true
+            end
+        end
+        if not dropped then break end
     end
 
     local knownCount = 0
