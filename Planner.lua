@@ -27,7 +27,7 @@ local Planner = {}
 ns.Planner = Planner
 
 local INF = math.huge
-local MAX_DEPTH = 2
+local MAX_DEPTH = 8
 local ITERATIONS = 3
 
 function Planner.Chance(rec, skill)
@@ -229,42 +229,44 @@ function Ctx:BuyUnit(item, qty)
     return ahCost / qty
 end
 
--- Recipe that can make `item` at skill s from the allowed set, or nil.
-function Ctx:Maker(item, s)
+-- Whether at least one allowed recipe can make `item` at skill s.
+function Ctx:HasMaker(item, s)
     local list = self.makers[item]
-    if not list then return end
-    local best, bestLearn
+    if not list then return false end
     for _, rec in ipairs(list) do
-        if self.allowed[rec] and self.learn[rec] <= s then
-            if not best or self.learn[rec] < bestLearn then best, bestLearn = rec, self.learn[rec] end
-        end
+        if self.allowed[rec] and self.learn[rec] <= s then return true end
     end
-    return best
+    return false
 end
 
 -- Replacement unit cost of `qty` units of `item` at skill s (starting from current AH cursor):
--- buy, or craft if cheaper.
+-- buy, or craft via the cheapest allowed maker if cheaper.
 function Ctx:UnitCost(item, s, depth, qty)
     qty = qty or 1
-    local buy = self:BuyUnit(item, qty)
-    if depth >= MAX_DEPTH then return buy end
-    local maker = self:Maker(item, s)
-    if maker then
-        local y = yieldOf(self.prof, maker)
-        local crafts = qty / y
-        local c = 0
-        local rg = maker.rg
-        for j = 1, #rg, 2 do
-            local u = self:UnitCost(rg[j], s, depth + 1, rg[j + 1] * crafts)
-            if u == INF then c = INF break end
-            c = c + u * rg[j + 1]
-        end
-        if c < INF then
-            c = c / y
-            if c < buy then return c end
+    local best = self:BuyUnit(item, qty)
+    if depth >= MAX_DEPTH or self.visiting[item] then return best end
+    local list = self.makers[item]
+    if not list then return best end
+    self.visiting[item] = true
+    for _, maker in ipairs(list) do
+        if self.allowed[maker] and self.learn[maker] <= s then
+            local y = yieldOf(self.prof, maker)
+            local crafts = qty / y
+            local c = 0
+            local rg = maker.rg
+            for j = 1, #rg, 2 do
+                local u = self:UnitCost(rg[j], s, depth + 1, rg[j + 1] * crafts)
+                if u == INF then c = INF break end
+                c = c + u * rg[j + 1]
+            end
+            if c < INF then
+                c = c / y
+                if c < best then best = c end
+            end
         end
     end
-    return buy
+    self.visiting[item] = nil
+    return best
 end
 
 -- Free units available now: earlier crafts first, then bags.
@@ -312,6 +314,24 @@ function Ctx:RevertUsage(mark)
     self.undoTop = mark
 end
 
+-- Cheapest current marginal craft tranche (unitPrice, availQty, maker) across all allowed makers.
+function Ctx:BestCraftTranche(item, s, depth, blocked)
+    local list = self.makers[item]
+    if not list or self.visiting[item] then return INF, 0, nil end
+    self.visiting[item] = true
+    local bestP, bestAvail, bestMaker = INF, 0, nil
+    for _, rec in ipairs(list) do
+        if self.allowed[rec] and self.learn[rec] <= s and not (blocked and blocked[rec]) then
+            local p, avail = self:NextCraftTranche(rec, s, depth)
+            if p < bestP or (p == bestP and p < INF and bestMaker and self.learn[rec] < self.learn[bestMaker]) then
+                bestP, bestAvail, bestMaker = p, avail, rec
+            end
+        end
+    end
+    self.visiting[item] = nil
+    return bestP, bestAvail, bestMaker
+end
+
 -- Cheapest current marginal tranche (unitPrice, availableQty) for obtaining `item`.
 function Ctx:NextReagentTranche(item, s, depth)
     local st = self:Supply(item)
@@ -330,12 +350,9 @@ function Ctx:NextReagentTranche(item, s, depth)
         if bagsLeft > 1e-9 then return 0, bagsLeft end
     end
     local buyP, buyAvail = nextBuyTranche(st, st.usedAH)
-    if depth < MAX_DEPTH then
-        local maker = self:Maker(item, s)
-        if maker then
-            local craftP, craftAvail = self:NextCraftTranche(maker, s, depth)
-            if craftP < buyP then return craftP, craftAvail end
-        end
+    if depth < MAX_DEPTH and not self.visiting[item] then
+        local craftP, craftAvail = self:BestCraftTranche(item, s, depth)
+        if craftP < buyP then return craftP, craftAvail end
     end
     return buyP, buyAvail
 end
@@ -369,10 +386,10 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
     local rest = qty - fromStock - fromBags
     local stockBefore = st.usedStock
 
-    local maker = (rest > 1e-9 and depth < MAX_DEPTH) and self:Maker(item, s) or nil
+    local canCraft = rest > 1e-9 and depth < MAX_DEPTH and not self.visiting[item] and self:HasMaker(item, s)
 
     -- Fast path: no prep-crafting possible (only stock/bags + tiered AH/vendor buy).
-    if not maker then
+    if not canCraft then
         local buyCost, a, v, ahMinP, ahMaxP = 0, 0, 0, nil, nil
         if rest > 1e-9 then
             buyCost, a, v, ahMinP, ahMaxP = buySplit(st, rest)
@@ -432,16 +449,11 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
     local boughtAH, boughtVendor, buySpent = 0, 0, 0
     local ahMinP, ahMaxP
     local craftedQty, craftEvalCost = 0, 0
-    local craftBlocked = false
-    local y = yieldOf(self.prof, maker)
-    local rg = maker.rg
+    local craftedByRec, craftedOrder, blocked
 
     while rem > 1e-9 do
         local buyP, buyAvail, isVendor = nextBuyTranche(st, st.usedAH)
-        local craftP, craftAvail = INF, 0
-        if not craftBlocked then
-            craftP, craftAvail = self:NextCraftTranche(maker, s, depth)
-        end
+        local craftP, craftAvail, maker = self:BestCraftTranche(item, s, depth, blocked)
         if buyP == INF and craftP == INF then
             self:RevertUsage(outerMark)
             return INF
@@ -463,19 +475,30 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
         else
             local take = math.min(rem, craftAvail)
             local trancheMark = self.undoTop
+            local y = yieldOf(self.prof, maker)
             local crafts = take / y
+            local rg = maker.rg
             local c = 0
+            self.visiting[item] = true
             for j = 1, #rg, 2 do
                 c = c + self:ReagentCost(rg[j], rg[j + 1] * crafts, s, depth + 1, false)
                 if c == INF then break end
             end
+            self.visiting[item] = nil
             if c == INF then
-                -- Shared base reagent exhaustion (Issue #4): revert this craft tranche and fall back to buying.
+                -- Shared base reagent exhaustion (Issue #4): revert this craft tranche and block this maker.
                 self:RevertUsage(trancheMark)
-                craftBlocked = true
+                blocked = blocked or {}
+                blocked[maker] = true
             else
                 craftEvalCost = craftEvalCost + c
                 craftedQty = craftedQty + take
+                if not craftedByRec then craftedByRec, craftedOrder = {}, {} end
+                if not craftedByRec[maker] then
+                    craftedOrder[#craftedOrder + 1] = maker
+                    craftedByRec[maker] = 0
+                end
+                craftedByRec[maker] = craftedByRec[maker] + take
                 rem = rem - take
             end
         end
@@ -509,28 +532,42 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
     end
 
     local craftActual = 0
-    if craftedQty > 1e-9 then
-        local crafts = craftedQty / y
-        local spentBefore = self.prepSpent or 0
-        for j = 1, #rg, 2 do
-            local rc = self:ReagentCost(rg[j], rg[j + 1] * crafts, s, depth + 1, true)
-            if rc == INF then return INF end
-            craftActual = craftActual + rc
+    if craftedOrder then
+        self.visiting[item] = true
+        for _, maker in ipairs(craftedOrder) do
+            local mQty = craftedByRec[maker]
+            if mQty > 1e-9 then
+                local y = yieldOf(self.prof, maker)
+                local crafts = mQty / y
+                local rg = maker.rg
+                local spentBefore = self.prepSpent or 0
+                local mActual = 0
+                for j = 1, #rg, 2 do
+                    local rc = self:ReagentCost(rg[j], rg[j + 1] * crafts, s, depth + 1, true)
+                    if rc == INF then
+                        self.visiting[item] = nil
+                        return INF
+                    end
+                    mActual = mActual + rc
+                end
+                craftActual = craftActual + mActual
+                -- this craft's own materials cost (nested extra crafts are recorded separately)
+                local own = mActual - ((self.prepSpent or 0) - spentBefore)
+                self.prepSpent = (self.prepSpent or 0) + own
+                if self.prepInfo then
+                    local pi = self.prepInfo[item] or { qty = 0, crafts = 0, cost = 0, rec = maker }
+                    pi.qty, pi.crafts, pi.cost = pi.qty + mQty, pi.crafts + crafts, pi.cost + own
+                    self.prepInfo[item] = pi
+                end
+                addTo(self.prep, item, mQty)
+                if self.prepBatches then
+                    table.insert(self.prepBatches, { rec = maker, crafts = crafts, item = item })
+                end
+                addTo(self.prepTotal, item, mQty)
+                self.prepRec[maker] = true
+            end
         end
-        -- this craft's own materials cost (nested extra crafts are recorded separately)
-        local own = craftActual - ((self.prepSpent or 0) - spentBefore)
-        self.prepSpent = (self.prepSpent or 0) + own
-        if self.prepInfo then
-            local pi = self.prepInfo[item] or { qty = 0, crafts = 0, cost = 0, rec = maker }
-            pi.qty, pi.crafts, pi.cost = pi.qty + craftedQty, pi.crafts + crafts, pi.cost + own
-            self.prepInfo[item] = pi
-        end
-        addTo(self.prep, item, craftedQty)
-        if self.prepBatches then
-            table.insert(self.prepBatches, { rec = maker, crafts = crafts, item = item })
-        end
-        addTo(self.prepTotal, item, craftedQty)
-        self.prepRec[item] = maker
+        self.visiting[item] = nil
     end
 
     local totalCost = buySpent + craftActual
@@ -650,7 +687,7 @@ function Planner.Build(prof, startSkill, target, planned)
     local ctx = setmetatable({
         prof = prof, supply = {}, makers = {}, allowed = {}, learn = {}, learnExact = {},
         sale = {}, saleSrc = {}, itemSale = {}, itemSaleSrc = {}, itemSaleInfo = {}, acq = {}, acqHow = {},
-        undo = {}, undoTop = 0,
+        undo = {}, undoTop = 0, visiting = {},
     }, Ctx)
 
     local candidates = {}
@@ -1032,7 +1069,7 @@ function Planner.Build(prof, startSkill, target, planned)
         for _, t in ipairs(tools) do
             if used[t.rec] then addAcq(t.rec) end
         end
-        for _, rec in pairs(ctx.prepRec) do addAcq(rec) end
+        for rec in pairs(ctx.prepRec) do addAcq(rec) end
         table.sort(acquire, function(a, b) return a.learn < b.learn end)
 
         -- Shopping list.

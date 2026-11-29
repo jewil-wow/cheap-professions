@@ -99,7 +99,7 @@ Can be bundled into a single quick cleanup branch:
 - [ ] **#21 Clarify or harden `"Avoid green"` behavior** (`Core.lua`, `Planner.lua`, `UI.lua`)
   - Currently `avoidGreen` only zeros out sale/reuse credit on green crafts, so cheap-material green crafts are still chosen despite high RNG variance. Decide whether to truly penalize/avoid green crafts unless no orange/yellow option exists, or clarify the tooltip/label.
 
-- [ ] **#22 Cheapest `Ctx:Maker` & deeper craft chains (`MAX_DEPTH > 2`)** (`Planner.lua`)
+- [x] **#22 Cheapest `Ctx:Maker` & deeper craft chains (`MAX_DEPTH > 2`)** (`Planner.lua`)
   - `Ctx:Maker` picks the lowest learn-level recipe instead of the cheapest one when multiple recipes produce the same item, and `MAX_DEPTH = 2` cuts off 3-step Engineering component chains.
 
 - [ ] **#23 Pass 1 bag awareness & Pass 2 pattern profitability verification** (`Planner.lua`)

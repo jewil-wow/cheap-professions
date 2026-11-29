@@ -2861,6 +2861,146 @@ test("issue #17: Step 1 warns and offers one-click button when Auctionator repli
     eq(findEnableBtn(), nil, "LegacyAH does not show enable button")
 end)
 
+
+local function withTempProf(key, recipes, fn)
+    ns.Data.recipes[key] = recipes
+    local success, err = pcall(fn)
+    ns.Data.recipes[key] = nil
+    if not success then error(err, 0) end
+end
+
+test("issue #22: Ctx:Maker picks cheapest recipe instead of lowest learn-level recipe", function()
+    -- All intermediate makers are grey by skill 60 so Final Gadget is the only leveling step at 60->61.
+    local recEarly = { n = "Early Widget", i = 90001, sp = 990001, src = "a", k = { 10, 20, 30, 40 }, rg = { 90010, 1 } }
+    local recCheap = { n = "Cheap Widget", i = 90001, sp = 990002, src = "a", k = { 45, 50, 55, 60 }, rg = { 90011, 1 } }
+    local recYield = { n = "Bulk Widget",  i = 90001, sp = 990003, src = "a", k = { 50, 54, 57, 60 }, y = 2, rg = { 90012, 1 } }
+    local recFinal = { n = "Final Gadget", i = 90009, sp = 990009, src = "a", k = { 60, 80, 90, 100 }, rg = { 90001, 2 } }
+
+    withTempProf("test_maker_cost", { recEarly, recCheap, recFinal }, function()
+        -- (a) Both makers priced: recCheap (100c) beats recEarly (1000c) despite higher learn level
+        setAH(90010, 1000, 50)
+        setAH(90011, 100, 50)
+        local plan = assert(ns.Planner.Build("test_maker_cost", 60, 61))
+        eq(#plan.gaps, 0, "no gaps when both makers are priced")
+        eq(plan.totals.ah, 200, "used Cheap Widget (2 x 100c = 200c) instead of Early Widget (2000c)")
+        ok(findShopRow(plan, 90011), "bought Cheap Widget reagent")
+        eq(findShopRow(plan, 90010), nil, "did not buy Early Widget reagent")
+        eq(plan.steps[1].prepInfo[90001].rec, recCheap, "prepInfo recorded Cheap Widget")
+
+        -- (b) Earlier maker's reagent is unpriced (INF): must still craft via recCheap
+        mockAucPrice[90010], mockAucQty[90010] = nil, nil
+        local planUnpriced = assert(ns.Planner.Build("test_maker_cost", 60, 61))
+        eq(#planUnpriced.gaps, 0, "falls back to priced higher-learn maker when earlier maker is unpriced")
+        eq(planUnpriced.totals.ah, 200, "crafted 2x via Cheap Widget for 200c")
+    end)
+
+    withTempProf("test_maker_yield", { recEarly, recCheap, recYield, recFinal }, function()
+        -- (c) Higher-yield maker: 150c for 2 units (75c/unit) beats 100c for 1 unit
+        setAH(90010, 1000, 50)
+        setAH(90011, 100, 50)
+        setAH(90012, 150, 50)
+        local plan = assert(ns.Planner.Build("test_maker_yield", 60, 61))
+        eq(#plan.gaps, 0, "no gaps with bulk maker")
+        eq(plan.totals.ah, 150, "picked Bulk Widget (150c for 2 units) over Cheap Widget (200c)")
+        ok(findShopRow(plan, 90012), "bought Bulk Widget reagent")
+        eq(findShopRow(plan, 90011), nil, "did not buy Cheap Widget reagent")
+    end)
+end)
+
+test("issue #22: multi-maker prep crafting switches makers across scarce reagent tranches and acquires all used makers", function()
+    -- Both intermediate makers are grey by skill 50 so Widget Assembly is the only leveling step at 50->51.
+    local recA = { n = "Standard Widget", i = 90002, sp = 990011, src = "t", k = { 10, 20, 30, 40 }, rg = { 90020, 1 } }
+    local recB = { n = "Efficient Widget", i = 90002, sp = 990012, src = "t", k = { 35, 40, 45, 50 }, y = 2, rg = { 90021, 1 } }
+    local recFinal = { n = "Widget Assembly", i = 90029, sp = 990019, src = "a", k = { 50, 70, 80, 90 }, rg = { 90002, 6 } }
+
+    withTempProf("test_maker_split", { recA, recB, recFinal }, function()
+        -- recB makes 2 per 90021 @ 100c (50c/unit), but only 2x 90021 exist -> covers 4 units.
+        -- recA makes 1 per 90020 @ 200c (200c/unit), unlimited -> covers remaining 2 units.
+        setAH(90020, 200, 100)
+        setAH(90021, 100, 2)
+
+        local plan = assert(ns.Planner.Build("test_maker_split", 50, 51))
+        eq(#plan.gaps, 0, "no gaps when second maker covers remainder after first maker exhausts reagent")
+        local rB = assert(findShopRow(plan, 90021), "bought scarce reagent for Efficient Widget")
+        local rA = assert(findShopRow(plan, 90020), "bought fallback reagent for Standard Widget")
+        eq(rB.ah, 2, "used all 2 units of scarce Efficient Widget reagent (4 widgets)")
+        eq(rA.ah, 2, "used 2 units of Standard Widget reagent for remaining 2 widgets")
+        eq(plan.totals.ah, 600, "total AH cost = 2*100c + 2*200c = 600c")
+
+        local acqRecs = {}
+        for _, a in ipairs(plan.acquire) do acqRecs[a.rec] = true end
+        ok(acqRecs[recA], "Standard Widget included in plan.acquire")
+        ok(acqRecs[recB], "Efficient Widget included in plan.acquire")
+    end)
+end)
+
+test("issue #22: Engineering 3-step prep craft chain (MAX_DEPTH > 2)", function()
+    local masterGoggles = assert(findRecipe("engineering", "Master Engineer's Goggles"))
+    ns.cdb.known.engineering = { [ns.RecipeKey(masterGoggles)] = true }
+    mockBags[6219] = 1 -- Arclight Spanner already owned
+
+    -- Chain: Master Engineer's Goggles -> Fire Goggles (d=0) -> Green Tinted Goggles (d=1)
+    --        -> Flying Tiger Goggles (d=2) -> 6x Light Leather + 2x Tigerseye (d=3).
+    -- Price ONLY the base reagents (no intermediate goggles on AH).
+    setAH(2318, 10, 100)  -- Light Leather (6 -> 60c)
+    setAH(818, 20, 100)   -- Tigerseye (2 -> 40c)
+    setAH(2319, 30, 100)  -- Medium Leather (4 -> 120c)
+    setAH(1206, 40, 100)  -- Moss Agate (2 -> 80c)
+    setAH(3864, 50, 100)  -- Citrine (2 -> 100c)
+    setAH(7068, 60, 100)  -- Elemental Fire (2 -> 120c)
+    setAH(4234, 70, 100)  -- Heavy Leather (4 -> 280c)
+    setAH(12364, 80, 100) -- Huge Emerald (2 -> 160c)
+    setAH(12810, 90, 100) -- Enchanted Leather (4 -> 360c)
+
+    -- (a) Flying Tiger Goggles absent from AH: must prep-craft all 3 tiers without a gap
+    local plan = assert(ns.Planner.Build("engineering", 290, 291))
+    eq(#plan.gaps, 0, "no gap when 3-step Engineering chain can be prep-crafted from base mats")
+    eq(plan.steps[1].rec, masterGoggles, "crafted Master Engineer's Goggles")
+    eq(assert(findShopRow(plan, 2318), "bought Light Leather").ah, 6, "bought 6 Light Leather for depth-3 Flying Tiger Goggles")
+    eq(assert(findShopRow(plan, 818), "bought Tigerseye").ah, 2, "bought 2 Tigerseye for depth-3 Flying Tiger Goggles")
+    ok(plan.steps[1].prepInfo[10500], "prepInfo includes Fire Goggles")
+    ok(plan.steps[1].prepInfo[4385], "prepInfo includes Green Tinted Goggles")
+    ok(plan.steps[1].prepInfo[4368], "prepInfo includes Flying Tiger Goggles")
+    eq(plan.totals.ah, 1320, "exact base-reagent AH total across 3-step chain")
+
+    -- (b) Overpriced Flying Tiger Goggles on AH (50000c) vs 100c to craft: must still prep-craft it
+    setAH(4368, 50000, 5)
+    local planCheap = assert(ns.Planner.Build("engineering", 290, 291))
+    eq(#planCheap.gaps, 0, "no gaps with overpriced depth-3 intermediate on AH")
+    eq(findShopRow(planCheap, 4368), nil, "did not buy overpriced Flying Tiger Goggles on AH")
+    eq(planCheap.totals.ah, 1320, "still crafted Flying Tiger Goggles for 100c instead of buying for 50000c")
+    ok(#ns.UI.Render(planCheap) > 0, "UI.Render succeeds on 3-step prep craft plan")
+end)
+
+test("issue #22: deep Leatherworking prep chain (depth 5) and crafting cycle termination", function()
+    -- (a) Wicked Leather Bracers (250->251, orange) from Ruined Leather Scraps + vendor dye/thread:
+    -- 8 Rugged <- 48 Thick <- 288 Heavy <- 1440 Medium <- 5760 Light <- 17280 Ruined Leather Scraps.
+    local bracers = assert(findRecipe("leatherworking", "Wicked Leather Bracers"))
+    ns.cdb.known.leatherworking = { [ns.RecipeKey(bracers)] = true }
+    setAH(2934, 1, 50000) -- Ruined Leather Scraps @ 1c
+    local lwPlan = assert(ns.Planner.Build("leatherworking", 250, 251))
+    eq(#lwPlan.gaps, 0, "no gaps for 5-step Leatherworking prep chain")
+    eq(lwPlan.steps[1].rec, bracers, "crafted Wicked Leather Bracers via 5-step leather chain")
+    local scraps = assert(findShopRow(lwPlan, 2934), "bought Ruined Leather Scraps")
+    eq(scraps.ah, 17280, "bought exact 17280 Ruined Leather Scraps for 8 Rugged Leather")
+    eq(lwPlan.totals.ah, 17280, "exact AH total for 5-step chain")
+
+    -- (b) Cyclic maker graph (90030 <-> 90031) must terminate cleanly without infinite recursion
+    local recXY = { n = "Make X from Y", i = 90030, sp = 990030, src = "a", k = { 1, 10, 20, 30 }, rg = { 90031, 1 } }
+    local recYX = { n = "Make Y from X", i = 90031, sp = 990031, src = "a", k = { 1, 10, 20, 30 }, rg = { 90030, 1 } }
+    local recUse = { n = "Use X",        i = 90032, sp = 990032, src = "a", k = { 50, 70, 80, 90 }, rg = { 90030, 1 } }
+
+    withTempProf("test_cycle", { recXY, recYX, recUse }, function()
+        local planGap = assert(ns.Planner.Build("test_cycle", 50, 51))
+        eq(#planGap.gaps, 1, "unpriced cycle terminates cleanly with a gap")
+
+        setAH(90031, 50, 10)
+        local planOk = assert(ns.Planner.Build("test_cycle", 50, 51))
+        eq(#planOk.gaps, 0, "cycle with one priced node resolves cleanly")
+        eq(planOk.totals.ah, 50, "crafts X from AH Y for 50c")
+    end)
+end)
+
 -- Summary ------------------------------------------------------------------
 local elapsed = os.clock() * 1000
 realPrint(("\n%d passed, %d failed%s (%.0f ms)"):format(
