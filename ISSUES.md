@@ -63,6 +63,28 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
   - Check `select(2, ns.CharSkill(plan.prof))` (stored on the plan) and skip rank banners already below/at `maxRank`.
   - **Done when:** Planning `125 -> 225` with `maxRank == 225` omits the 150 banner.
 
+- [ ] **#36 Failed commit leaks supply and drops materials from the shopping list** (`Planner.lua`)
+  - `Ctx:PointCost(rec, s, true)` sets no undo mark, so if one reagent's committed `ReagentCost` returns `INF` after earlier reagents were committed, their `st.used*` / `stock` changes stay applied. `record` then returns `false` (the point becomes a gap) and discards `ctx.sink`, so those already-consumed materials never reach the shopping list, while later steps see reduced supply. The same applies to nested prep commits in the hybrid path of `Ctx:ReagentCost` (returns `INF` mid-loop without reverting).
+  - Should be unreachable as long as dry run and commit agree (#4), but the dry-run/commit duplication (fast + hybrid path × eval + commit) makes divergence easy to reintroduce.
+  - Take an undo mark at the start of every commit and revert on failure (or assert in tests that a committed step never fails after its dry run succeeded).
+  - **Done when:** Unit test that forces a commit to fail mid-craft leaves supply cursors unchanged and the shopping list matches the sum of step materials.
+
+- [ ] **#37 Unknown AH quantity is treated as infinite supply** (`Planner.lua`, `Prices.lua`)
+  - `Ctx:Supply` sets `ahQty = ah and (qty or INF)`. When captured order-book tiers are missing or discarded (older than `maxAgeDays`, or older than *any* later Auctionator scan per `depthEntry`) and Auctionator's price history has no `available` count, the planner assumes unlimited stock at the lowest buyout — bypassing the bait-auction protection from #17/#23.
+  - Unverified: an Auctionator browse scan that doesn't cover the plan's reagents still bumps `TimeOfLastBrowseScan` and invalidates all captured tiers.
+  - Options: invalidate tiers per item (only when the newer scan actually saw that item), treat unknown quantity as a conservative cap, and/or flag those reagents in Step 3 as "supply unknown".
+  - **Done when:** Unit tests cover (a) a browse scan not touching an item keeps its captured tiers, and (b) a flat price with unknown quantity is flagged/capped instead of treated as infinite.
+
+- [ ] **#38 Trainer scan & profession detection assume an English client** (`Core.lua`, `Scan.lua`, `Planner.lua`)
+  - `ns.ProfKey(name)` only matches English profession names. `Scan.Trainer` calls it on `GetTrainerServiceSkillReq`'s (localized) skill name, so on non-English clients trainer learn levels/costs are likely never recorded, silently. Shipped `TrainerData` and `Scan.Index().byName` matching are also by English recipe name.
+  - Unverified on a non-English client. Resolve trainer profession via skill line / the open trainer's profession rather than its name where possible, and prefer item/spell IDs over names for recipe matching.
+  - **Done when:** Unit test with a localized trainer skill name (e.g. `"Schneiderei"`) still records trainer data for tailoring.
+
+- [ ] **#39 "Plan is stale" notices are lost on `/reload`** (`UI.lua`)
+  - The `stale` table in `UI.lua` lives only in memory. After learning recipes, visiting a trainer, or changing settings, a `/reload` or relog shows the old saved plan with no warning (only the AH-scan notice survives, since it compares timestamps).
+  - Persist the reason with the saved plan (e.g. `cdb.plans[prof].staleReason`), or derive staleness from timestamps (`known`/`trainer`/`opts` updatedAt vs `plan.builtAt`).
+  - **Done when:** Unit test: mark a plan stale, simulate reload (clear `live`/`stale`), and the notice still shows.
+
 ---
 
 ## Small Polish Batch
