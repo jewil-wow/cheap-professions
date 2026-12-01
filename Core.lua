@@ -15,6 +15,11 @@ local DB_DEFAULTS = {
     ahDepth = {},
     -- per-profession target skill (absent = 300)
     targets = {},
+    -- monotonic revision counters for account-wide data (detects stale saved plans across reloads/alts)
+    revs = {
+        settings = 0,
+        trainer = {},
+    },
     opts = {
         useBags = true,      -- count reagents in bags/bank as free
         includeBooks = true, -- consider recipes you'd have to buy (priced from AH / vendor)
@@ -222,6 +227,14 @@ ns.On("ADDON_LOADED", function(name)
         ns.db.ahSellSeeded = true
     end
 end)
+
+function ns.Revs()
+    ns.db = ns.db or {}
+    if type(ns.db.revs) ~= "table" then ns.db.revs = {} end
+    if type(ns.db.revs.settings) ~= "number" then ns.db.revs.settings = 0 end
+    if type(ns.db.revs.trainer) ~= "table" then ns.db.revs.trainer = {} end
+    return ns.db.revs
+end
 
 function ns.Planned(prof)
     ns.cdb.planned[prof] = ns.cdb.planned[prof] or {}

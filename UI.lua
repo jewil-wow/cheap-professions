@@ -957,7 +957,6 @@ function UI.ExportShoppingList(plan)
 end
 
 local live = {} -- prof -> plan (with recipe tables), for this session
-local stale = {} -- prof -> reason new data arrived since the plan was made
 
 local tabs = {}
 
@@ -1293,6 +1292,13 @@ local function storePlan(prof, plan)
     ns.cdb.plans[prof] = freeze(plan, prof)
 end
 
+local function setPlanStale(prof, reason)
+    if not prof then return end
+    if live[prof] then live[prof].staleReason = reason end
+    local stored = ns.cdb and ns.cdb.plans and ns.cdb.plans[prof]
+    if type(stored) == "table" then stored.staleReason = reason end
+end
+
 -- Draw the saved plan for the selected profession (no recalculation).
 -- When Auctionator last started an AH scan (full or quick), or nil.
 local function lastScanTime()
@@ -1324,8 +1330,17 @@ function UI.Refresh()
     local head = {}
     head[#head + 1] = { text = ("%sPlan made %s from skill %d.%s"):format(
         GRY, date("%b %d %H:%M", plan.builtAt or time()), plan.start, R) }
-    if stale[state.prof] then
-        head[#head + 1] = { text = ORA .. stale[state.prof] .. " Press Re-plan to use it." .. R }
+    if plan.staleReason then
+        head[#head + 1] = { text = ORA .. plan.staleReason .. " Press Re-plan to use it." .. R }
+    end
+    local revs = ns.Revs and ns.Revs()
+    if revs then
+        if (plan.settingsRev or 0) ~= (revs.settings or 0) then
+            head[#head + 1] = { text = ORA .. "Settings changed since this plan was made. Press Re-plan to use it." .. R }
+        end
+        if (plan.trainerRev or 0) ~= (revs.trainer[state.prof] or 0) then
+            head[#head + 1] = { text = ORA .. "New trainer data was recorded. Press Re-plan to use it." .. R }
+        end
     end
     local scanned = lastScanTime()
     if scanned and plan.builtAt and scanned > plan.builtAt then
@@ -1363,25 +1378,26 @@ function UI.Replan()
         return
     end
     plan.builtAt = time()
-    storePlan(state.prof, plan)
-    stale[state.prof] = ns.Prices.HasPending()
+    local revs = ns.Revs and ns.Revs()
+    plan.settingsRev = revs and revs.settings or 0
+    plan.trainerRev = revs and revs.trainer[state.prof] or 0
+    plan.staleReason = ns.Prices.HasPending()
         and "Some item details were still loading when this plan was made, so sale values may be low." or nil
+    storePlan(state.prof, plan)
     UI.Refresh()
 end
 
--- Settings changed: rebuild the open plan; other saved plans just get a notice.
+-- Settings changed: bump account-wide settings revision so other saved plans (including alts)
+-- show a stale notice, and rebuild the open plan if the window is shown.
 function UI.SettingsChanged()
-    for _, prof in ipairs(ns.PROFESSIONS) do
-        if prof ~= state.prof or not (frame and frame:IsShown()) then
-            if savedPlan(prof) then stale[prof] = "Settings changed since this plan was made." end
-        end
-    end
+    local revs = ns.Revs and ns.Revs()
+    if revs then revs.settings = (revs.settings or 0) + 1 end
     if frame and frame:IsShown() and state.prof then UI.Replan() end
 end
 
--- New trainer/recipe data arrived: keep the plan, but say so.
+-- New per-character recipe data (or custom notice) arrived: persist on the saved plan and redraw.
 function UI.MarkStale(prof, reason)
-    if prof then stale[prof] = reason end
+    setPlanStale(prof, reason)
     UI.Refresh()
 end
 

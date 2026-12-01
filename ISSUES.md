@@ -80,7 +80,7 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
   - Unverified on a non-English client. Resolve trainer profession via skill line / the open trainer's profession rather than its name where possible, and prefer item/spell IDs over names for recipe matching.
   - **Done when:** Unit test with a localized trainer skill name (e.g. `"Schneiderei"`) still records trainer data for tailoring.
 
-- [ ] **#39 "Plan is stale" notices are lost on `/reload`** (`UI.lua`)
+- [x] **#39 "Plan is stale" notices are lost on `/reload`** (`UI.lua`)
   - The `stale` table in `UI.lua` lives only in memory. After learning recipes, visiting a trainer, or changing settings, a `/reload` or relog shows the old saved plan with no warning (only the AH-scan notice survives, since it compares timestamps).
   - Persist the reason with the saved plan (e.g. `cdb.plans[prof].staleReason`), or derive staleness from timestamps (`known`/`trainer`/`opts` updatedAt vs `plan.builtAt`).
   - **Done when:** Unit test: mark a plan stale, simulate reload (clear `live`/`stale`), and the notice still shows.

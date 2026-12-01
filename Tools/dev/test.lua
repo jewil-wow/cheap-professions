@@ -3954,6 +3954,287 @@ test("issue #38: Scan.Trainer uses C_TooltipInfo.GetTrainerService spell/item ID
     eq(ns.db.trainer.alchemy[ns.RecipeKey(lifeToEarth)], nil, "Life->Earth not overwritten by Fire->Earth")
 end)
 
+-- =========================================================================
+-- Issue #39: "Plan is stale" notices survive /reload
+-- =========================================================================
+local function withReloadableSession(fn)
+    local savedFrames = frames
+    local savedListeners = mockEventBusListeners
+    local savedSpecial = UISpecialFrames
+    local savedSlash = SlashCmdList
+    local savedGlobal = _G.jewilUI_ProfessionLeveler
+
+    local function loadInstance()
+        frames = {}
+        mockEventBusListeners = {}
+        UISpecialFrames = {}
+        SlashCmdList = {}
+        local inst = {}
+        local files = { "Core.lua", "Prices.lua", "Scan.lua", "Planner.lua", "Skin.lua", "UI.lua" }
+        for _, file in ipairs(files) do
+            local chunk = assert(loadfile(root .. file))
+            chunk("jewilUI_ProfessionLeveler", inst)
+            if file == "Core.lua" then inst.Data = ns.Data end
+        end
+        local instOnEvent = frames[1].scripts.OnEvent
+        instOnEvent(frames[1], "ADDON_LOADED", "jewilUI_ProfessionLeveler")
+        return inst, instOnEvent
+    end
+
+    local function reload(nextCharDB)
+        jewilUI_ProfessionLevelerDB = jewilUI_ProfessionLevelerDB and CopyTable(jewilUI_ProfessionLevelerDB) or nil
+        if nextCharDB ~= nil then
+            jewilUI_ProfessionLevelerCharDB = nextCharDB and CopyTable(nextCharDB) or nil
+        else
+            jewilUI_ProfessionLevelerCharDB = jewilUI_ProfessionLevelerCharDB and CopyTable(jewilUI_ProfessionLevelerCharDB) or nil
+        end
+        return loadInstance()
+    end
+
+    local okCall, err = pcall(function()
+        local inst, instOnEvent = loadInstance()
+        fn(inst, instOnEvent, reload)
+    end)
+
+    frames = savedFrames
+    mockEventBusListeners = savedListeners
+    UISpecialFrames = savedSpecial
+    SlashCmdList = savedSlash
+    _G.jewilUI_ProfessionLeveler = savedGlobal
+
+    if not okCall then error(err, 0) end
+end
+
+local function seedPricesWithSellValues()
+    local items, books = allKnownItems()
+    for id in pairs(items) do
+        setAH(id, books[id] and 20000 or 200, 1000)
+        mockSellPrice[id] = 10
+    end
+end
+
+test("issue #39: MarkStale notice survives /reload and clears on Re-plan", function()
+    seedPricesWithSellValues()
+    withReloadableSession(function(inst, _, reload)
+        inst.UI.Show("tailoring")
+        inst.UI.MarkStale("tailoring", "Your known recipes were updated.")
+        ok(hasVisibleText("Your known recipes were updated."),
+            "stale notice visible before reload")
+
+        -- Simulate /reload: wipes in-memory live/stale tables, keeps SavedVariables
+        local inst2 = reload()
+        inst2.UI.Show("tailoring")
+        ok(hasVisibleText("Your known recipes were updated."),
+            "MarkStale notice must still show after /reload")
+
+        -- Clicking Re-plan clears the notice, and it stays cleared across another reload
+        click(uiWidgets().replan)
+        ok(not hasVisibleText("Your known recipes were updated."),
+            "stale notice clears after Re-plan")
+
+        local inst3 = reload()
+        inst3.UI.Show("tailoring")
+        ok(not hasVisibleText("Your known recipes were updated."),
+            "cleared stale notice stays gone after subsequent /reload")
+    end)
+end)
+
+test("issue #39: known-recipe scan and trainer scan stale notices survive /reload (including unloaded plans)", function()
+    seedPricesWithSellValues()
+    withReloadableSession(function(inst, _, reload)
+        inst.UI.Show("alchemy")
+        inst.UI.Show("tailoring")
+
+        -- Reload first so neither plan is thawed in `live` yet when scans arrive
+        local inst2, onEv2 = reload()
+
+        -- Scan known Tailoring recipes while planner window is closed and live.tailoring is nil
+        local bolt = assert(findRecipe("tailoring", "Bolt of Linen Cloth"))
+        mockTradeSkill = {
+            prof = "Tailoring",
+            linked = false,
+            recipes = {
+                [bolt.sp] = { name = "Bolt of Linen Cloth", item = bolt.i, learned = true, yield = 1 },
+            },
+        }
+        inst2.Scan.TradeSkill()
+
+        -- Scan Alchemy trainer while planner window is closed and live.alchemy is nil
+        local healPot = assert(findRecipe("alchemy", "Elixir of Minor Strength"))
+        mockTrainerServices = {
+            { name = healPot.n, skill = "Alchemy", rank = 1, cost = 50 },
+        }
+        onEv2(frames[1], "TRAINER_SHOW")
+
+        -- Simulate /reload before the user ever opens the planner window
+        local inst3 = reload()
+        inst3.UI.Show("tailoring")
+        ok(hasVisibleText("Your known recipes were updated."),
+            "known-recipe stale notice must survive /reload even when plan was not thawed in live")
+        ok(not hasVisibleText("New trainer data was recorded."),
+            "Tailoring must not show Alchemy trainer stale notice")
+
+        local w3 = uiWidgets()
+        click(assert(w3.tabs["Alchemy"], "Alchemy tab not found"))
+        ok(hasVisibleText("New trainer data was recorded."),
+            "trainer scan stale notice must survive /reload even when plan was not thawed in live")
+        ok(not hasVisibleText("Your known recipes were updated."),
+            "Alchemy must not show Tailoring known-recipe stale notice")
+
+        -- Re-planning Alchemy clears its trainer notice across reloads
+        click(w3.replan)
+        ok(not hasVisibleText("New trainer data was recorded."),
+            "trainer stale notice clears on Re-plan")
+        local inst4 = reload()
+        inst4.UI.Show("alchemy")
+        ok(not hasVisibleText("New trainer data was recorded."),
+            "cleared trainer stale notice stays gone after /reload")
+    end)
+end)
+
+test("issue #39: SettingsChanged stale notices survive /reload (window open and closed)", function()
+    seedPricesWithSellValues()
+    withReloadableSession(function(inst, _, reload)
+        inst.UI.Show("alchemy")
+        inst.UI.Show("tailoring")
+
+        -- Toggle Avoid green while Tailoring is shown: Tailoring replans, Alchemy becomes stale
+        local green = assert(findAvoidGreenCheck(), "Avoid green checkbox not found")
+        green:SetChecked(false)
+        click(green)
+
+        -- Simulate /reload before viewing Alchemy
+        local inst2 = reload()
+        inst2.UI.Show("tailoring")
+        ok(not hasVisibleText("Settings changed since this plan was made."),
+            "Tailoring was replanned on setting toggle so it must not be stale after /reload")
+
+        local w2 = uiWidgets()
+        click(assert(w2.tabs["Alchemy"], "Alchemy tab not found"))
+        ok(hasVisibleText("Settings changed since this plan was made."),
+            "Alchemy saved plan must still show settings-changed notice after /reload")
+
+        -- Re-plan Alchemy to clear its notice, then hide window and change setting via /cp opt
+        click(w2.replan)
+        ok(not hasVisibleText("Settings changed since this plan was made."),
+            "Alchemy settings notice clears after Re-plan")
+        inst2.UI.Toggle() -- close window
+        SlashCmdList.JEWILUI_PROFESSIONLEVELER("opt bags off")
+
+        -- Simulate /reload and verify both saved plans show the settings-changed notice
+        local inst3 = reload()
+        inst3.UI.Show("tailoring")
+        ok(hasVisibleText("Settings changed since this plan was made."),
+            "Tailoring must show settings-changed notice after closed-window /cp opt and /reload")
+        click(assert(uiWidgets().tabs["Alchemy"], "Alchemy tab not found"))
+        ok(hasVisibleText("Settings changed since this plan was made."),
+            "Alchemy must show settings-changed notice after closed-window /cp opt and /reload")
+    end)
+end)
+
+test("issue #39: Prices.HasPending stale notice during Re-plan survives /reload", function()
+    -- Seed AH prices but leave mockSellPrice / mockItemName empty so GetItemInfo returns nil
+    seedTailoringAndAlchemyPrices()
+    withReloadableSession(function(inst, _, reload)
+        inst.UI.Show("tailoring")
+        ok(hasVisibleText("Some item details were still loading"),
+            "pending-item stale notice visible right after build with uncached items")
+
+        -- Now items finish loading into client cache before /reload
+        seedPricesWithSellValues()
+
+        local inst2 = reload()
+        inst2.UI.Show("tailoring")
+        ok(hasVisibleText("Some item details were still loading"),
+            "pending-item stale notice must survive /reload until Re-planned")
+
+        -- Re-planning with cached item details clears the notice permanently
+        click(uiWidgets().replan)
+        ok(not hasVisibleText("Some item details were still loading"),
+            "pending-item notice clears once Re-planned with loaded item data")
+
+        local inst3 = reload()
+        inst3.UI.Show("tailoring")
+        ok(not hasVisibleText("Some item details were still loading"),
+            "cleared pending-item notice stays gone after /reload")
+    end)
+end)
+
+test("issue #39: cross-character account-wide setting & trainer changes mark Character A's saved plans stale", function()
+    seedPricesWithSellValues()
+    withReloadableSession(function(instA, _, reload)
+        -- Character A builds and saves Tailoring and Alchemy plans
+        instA.UI.Show("alchemy")
+        instA.UI.Show("tailoring")
+        local charADB = CopyTable(jewilUI_ProfessionLevelerCharDB)
+
+        -- Switch to Character B (fresh per-character DB, shared account-wide DB)
+        local instB, onEvB = reload(false)
+        SlashCmdList.JEWILUI_PROFESSIONLEVELER("opt books off")
+        local bolt = assert(findRecipe("tailoring", "Bolt of Linen Cloth"))
+        mockTrainerServices = {
+            { name = bolt.n, skill = "Tailoring", rank = 1, cost = 50 },
+        }
+        onEvB(frames[1], "TRAINER_SHOW")
+
+        -- Switch back to Character A
+        local instA2 = reload(charADB)
+        instA2.UI.Show("tailoring")
+        ok(hasVisibleText("Settings changed since this plan was made."),
+            "Character A Tailoring plan must show settings-changed notice after Character B changed /cp opt")
+        ok(hasVisibleText("New trainer data was recorded."),
+            "Character A Tailoring plan must show trainer notice after Character B scanned Tailoring trainer")
+
+        local wA2 = uiWidgets()
+        click(assert(wA2.tabs["Alchemy"], "Alchemy tab not found"))
+        ok(hasVisibleText("Settings changed since this plan was made."),
+            "Character A Alchemy plan must show settings-changed notice after Character B changed /cp opt")
+        ok(not hasVisibleText("New trainer data was recorded."),
+            "Character A Alchemy plan must NOT show trainer notice when Character B only scanned Tailoring")
+
+        -- Re-planning Tailoring on Character A clears both notices permanently
+        click(assert(wA2.tabs["Tailoring"], "Tailoring tab not found"))
+        click(wA2.replan)
+        ok(not hasVisibleText("Settings changed since this plan was made."),
+            "Character A Tailoring settings notice clears on Re-plan")
+        ok(not hasVisibleText("New trainer data was recorded."),
+            "Character A Tailoring trainer notice clears on Re-plan")
+
+        local instA3 = reload()
+        instA3.UI.Show("tailoring")
+        ok(not hasVisibleText("Settings changed since this plan was made."),
+            "cleared settings notice stays gone after reload")
+        ok(not hasVisibleText("New trainer data was recorded."),
+            "cleared trainer notice stays gone after reload")
+    end)
+end)
+
+test("issue #39: pre-upgrade saved plans and missing ns.db.revs degrade safely without false warnings", function()
+    seedPricesWithSellValues()
+    withReloadableSession(function(inst, _, reload)
+        inst.UI.Show("tailoring")
+        -- Simulate pre-upgrade SavedVariables: strip rev fields from saved plan and account DB
+        jewilUI_ProfessionLevelerCharDB.plans.tailoring.settingsRev = nil
+        jewilUI_ProfessionLevelerCharDB.plans.tailoring.trainerRev = nil
+        jewilUI_ProfessionLevelerDB.revs = nil
+
+        local inst2 = reload()
+        inst2.UI.Show("tailoring")
+        ok(not hasVisibleText("Settings changed since this plan was made."),
+            "pre-upgrade saved plan must not falsely show settings notice before any setting changes")
+        ok(not hasVisibleText("New trainer data was recorded."),
+            "pre-upgrade saved plan must not falsely show trainer notice before any trainer scan")
+
+        -- Deleting ns.db.revs at runtime before SettingsChanged / Refresh must not error
+        inst2.db.revs = nil
+        inst2.UI.Toggle()
+        SlashCmdList.JEWILUI_PROFESSIONLEVELER("ahsell add 2996")
+        inst2.UI.Show("tailoring")
+        ok(hasVisibleText("Settings changed since this plan was made."),
+            "defensive revs init still flags pre-upgrade plan stale once a setting actually changes")
+    end)
+end)
+
 -- Summary ------------------------------------------------------------------
 local elapsed = os.clock() * 1000
 realPrint(("\n%d passed, %d failed%s (%.0f ms)"):format(

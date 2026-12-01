@@ -315,9 +315,13 @@ function Scan.Trainer()
     if updated > 0 and updated ~= lastTrainerCount then
         lastTrainerCount = updated
         ns.Print(("Recorded %d trainer recipes (learn levels and costs)."):format(updated))
-        if ns.UI then
-            for prof in pairs(touched) do ns.UI.MarkStale(prof, "New trainer data was recorded.") end
+        local trainerRevs = ns.Revs and ns.Revs().trainer
+        if trainerRevs then
+            for prof in pairs(touched) do
+                trainerRevs[prof] = (trainerRevs[prof] or 0) + 1
+            end
         end
+        if ns.UI and ns.UI.Refresh then ns.UI.Refresh() end
     end
 end
 
