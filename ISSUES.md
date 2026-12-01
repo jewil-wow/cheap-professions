@@ -85,6 +85,29 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
   - Persist the reason with the saved plan (e.g. `cdb.plans[prof].staleReason`), or derive staleness from timestamps (`known`/`trainer`/`opts` updatedAt vs `plan.builtAt`).
   - **Done when:** Unit test: mark a plan stale, simulate reload (clear `live`/`stale`), and the notice still shows.
 
+- [ ] **#40 "Your known recipes were updated" fires on every profession window open** (`Scan.lua`, `UI.lua`)
+  - `Scan.TradeSkill` calls `UI.MarkStale(prof, "Your known recipes were updated.")` whenever `matched > 0`, without checking whether the known set actually changed. It runs (debounced) on `TRADE_SKILL_SHOW` and every `TRADE_SKILL_LIST_UPDATE`, so simply opening the profession window marks the plan stale. Since #39 the reason is persisted on the saved plan (`staleReason`), so the false notice also survives `/reload`.
+  - Effect: the orange "Press Re-plan" banner is nearly always shown, so players learn to ignore it, including when it matters.
+  - Compare the new `known` set with the previous `ns.cdb.known[prof]` (added/removed keys) and only mark stale when it differs. Consider the same for `yields` changes (account-wide, noted in BACKLOG.md #39 concerns).
+  - **Done when:** Unit test: running `Scan.TradeSkill` twice with the same learned recipes leaves the plan without a stale notice; learning one new recipe sets it.
+
+- [ ] **#41 Captured AH depth may be discarded by the Auctionator snapshot comparison** (`Prices.lua`, `Scan.lua`) — **SUSPECTED, NOT CONFIRMED**
+  - > **Before working on this issue (human or agent): ask the owner to confirm the behaviour in game first.** It's a hunch from reading the code, not an observed bug. Don't implement a fix until it's reproduced. Suggested repro: search a reagent on the AH (live commodity search), close the AH, run an Auctionator browse/quick scan that doesn't include that reagent, then `/dump jewilUI_ProfessionLevelerDB.ahDepth` and check whether the item's tiers are still used (Step 3 should show a price range and no "supply unknown").
+  - Since #37, `depthEntry` (`Prices.lua`) keeps captured order-book tiers after a newer Auctionator scan only if Auctionator's *current* flat price/quantity exactly equal the snapshot (`aucP`/`aucQ`) taken when the tiers were captured (`makeDepthEntry` in `Scan.lua`). This depends on Auctionator internals matching our assumptions exactly.
+  - Suspected failure modes:
+    - **Event ordering:** `Scan.CommoditySearch` / `Scan.ItemSearch` snapshot Auctionator's price in the same search-results event that Auctionator itself may use to update its price. If our handler runs first, `aucP` is Auctionator's *old* price. Once Auctionator records the new one, the prices no longer match and the fresh tiers are invalidated after the next unrelated scan.
+    - **`aucP == false`:** an item Auctionator had no price for at capture time loses its tiers as soon as Auctionator gets any price, even an identical one (this is current tested behaviour, see the #37 tests).
+    - **Quantity drift:** `aucQ` comes from Auctionator's newest price-history `available`, which may update on a different schedule than the price.
+  - Symptom if real: bait-auction protection (#17) quietly stops working for those items, which fall back to the flat price capped at `unknownQtyCap` (1). That shows up as "supply unknown" or gaps for reagents the player did search.
+  - **Done when:** Confirmed (or ruled out) in game. If confirmed: a unit test reproduces the specific failure mode, and depth captured by a live search survives an unrelated later scan.
+
+- [ ] **#42 Dry-run / commit duplication in reagent costing** (`Planner.lua`, `Tools/dev/test.lua`) — low priority
+  - `Ctx:ReagentCost` computes every reagent cost twice: a dry run (`commit = false`, tentative usage on the undo stack, then reverted) to evaluate, and a commit to apply. Each has a fast path (buy only) and a hybrid path (buy or prep-craft), so four branches must agree. Most hard planner bugs came from them diverging (#4, #22, #23, #36).
+  - Since #36 a divergence fails safely: the commit rolls back and the skill point becomes a gap, without corrupting supply or totals. It still produces wrong plans (unexplained gaps, recipes skipped), and only a player noticing would reveal it.
+  - **Part A (do soon, cheap):** a test-only invariant: whenever a dry run of `PointCost` / `OneCraft` succeeds, the commit that follows must also succeed and produce the same materials cost (within tolerance). Wire it into the existing planner tests (e.g. a debug flag on `ctx` that `record` checks) so any future divergence fails a test.
+  - **Part B (optional, later):** merge the two paths. The dry run already mutates usage through the undo log, so a commit can become "dry run, then `CommitUsage` instead of `RevertUsage`, plus bookkeeping" (sink rows, consumption, prep batches/info, `prepSpent`), with the selection-only adjustment (replacement cost for stock later steps need) applied only when evaluating. The hybrid path already replays recorded craft tranches on commit (#36), so it's partly there. This is a medium refactor contained to one function, not a rewrite. Best done just before more supply-logic changes (#18, #20).
+  - **Done when:** (A) the invariant runs in the test suite and passes. (B, if taken) there's one costing path, and all existing tests pass unchanged.
+
 ---
 
 ## Small Polish Batch
@@ -120,6 +143,9 @@ Can be bundled into a single quick cleanup branch:
 
 - [ ] **#21 Clarify or harden `"Avoid green"` behavior** (`Core.lua`, `Planner.lua`, `UI.lua`)
   - Currently `avoidGreen` only zeros out sale/reuse credit on green crafts, so cheap-material green crafts are still chosen despite high RNG variance. Decide whether to truly penalize/avoid green crafts unless no orange/yellow option exists, or clarify the tooltip/label.
+  - **Conflicts with reuse valuation:** in Pass 2's `bestAt` (`Planner.lua`), a green craft's selection cost is replaced by raw `mats`, discarding *both* the sale credit and the replacement-value credit for output later steps need (`keep` in `Ctx:PointCost`). So a green intermediate (bolts, leather, parts) that a later step needs is judged as if its output were wasted. The planner picks a yellow recipe instead (output sold/vendored) and makes the intermediate later as grey prep crafts, paying for both sets of materials. The RNG risk `avoidGreen` guards against mostly doesn't apply here: a craft that misses its skill-up still produces an item the plan needs. Plan totals stay honest (pruning and choosing between iterations compare true `totals.net`), but the step choices are suboptimal.
+  - Likely fix: under `avoidGreen`, zero only the sold part of the credit (`(made - keep) * saleU`) and keep the `keep * repl` reuse credit. Pass 1 (`evalPass1`) only uses sale credit, so it isn't affected.
+  - **Done when:** Unit test where a green intermediate is needed by a later step: with `avoidGreen` on, the planner still schedules the green intermediate craft as a step when it's cheaper overall than a yellow recipe plus later prep crafts.
 
 - [x] **#22 Cheapest `Ctx:Maker` & deeper craft chains (`MAX_DEPTH > 2`)** (`Planner.lua`)
   - `Ctx:Maker` picks the lowest learn-level recipe instead of the cheapest one when multiple recipes produce the same item, and `MAX_DEPTH = 2` cuts off 3-step Engineering component chains.
