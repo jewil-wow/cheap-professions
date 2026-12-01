@@ -253,6 +253,11 @@ Auctionator = {
             ScanComplete = "replicate_scan_complete",
         },
     },
+    IncrementalScan = {
+        Events = {
+            ScanComplete = "full_incremental_scan_complete",
+        },
+    },
     EventBus = {
         Register = function(_, listener, events)
             for _, ev in ipairs(events) do
@@ -3492,6 +3497,207 @@ test("issue #36: real Engineering tiered prep-craft commits cleanly in tranche o
     eq(assert(findShopRow(plan, 2589), "Linen Cloth").ah, 4, "4 Linen Cloth (2 @ 1c + 2 @ 2c)")
     eq(assert(findShopRow(plan, 159), "Refreshing Spring Water").vendor, 2, "2 vendor Refreshing Spring Water")
     eq(plan.totals.ah, 601, "exact AH total = 400 + 100 + 70 + 25 + 6 = 601c")
+end)
+
+
+-- =========================================================================
+-- Issue #37: Unknown AH quantity and per-item tier invalidation
+-- =========================================================================
+test("issue #37: browse scan not touching an item keeps its captured tiers while invalidating touched items", function()
+    -- Capture order-book depth for Linen Cloth (2589) and Silk Cloth (4306).
+    fireCommoditySearch(2589, { { 50, 5 }, { 500, 100 } })
+    fireCommoditySearch(4306, { { 100, 5 }, { 400, 50 } })
+
+    -- Later Auctionator browse scan bumps TimeOfLastBrowseScan and updates ONLY Silk Cloth (4306).
+    fakeNow = fakeNow + 300
+    Auctionator.SavedState.TimeOfLastBrowseScan = fakeNow
+    setAH(4306, 250, 80, 0)
+
+    -- Untouched Linen Cloth must keep its captured order-book tiers and exact tiered cost.
+    local pLinen, _, qLinen, tiersLinen = ns.Prices.AH(2589)
+    eq(pLinen, 50, "untouched Linen Cloth keeps min price 50c")
+    eq(qLinen, 105, "untouched Linen Cloth keeps total tiered qty 105")
+    ok(tiersLinen and #tiersLinen == 4, "untouched Linen Cloth keeps captured order-book tiers")
+
+    local plan = assert(ns.Planner.Build("tailoring", 1, 21))
+    local linen = assert(findShopRow(plan, 2589), "Linen Cloth in shopping list")
+    eq(linen.ah, 20, "buys 20 Linen Cloth")
+    eq(linen.ahCost, 7750, "untouched Linen Cloth uses tiered cost (5*50 + 15*500 = 7750c), not flat 1000c")
+
+    -- Touched Silk Cloth must invalidate its old tiers and use the newer flat browse price.
+    local pSilk, _, qSilk, tiersSilk = ns.Prices.AH(4306)
+    eq(pSilk, 250, "touched Silk Cloth uses new flat price 250c")
+    eq(qSilk, 80, "touched Silk Cloth uses new qty 80")
+    eq(tiersSilk, nil, "touched Silk Cloth invalidates superseded tiers")
+end)
+
+test("issue #37: flat AH price with unknown quantity is capped instead of treated as infinite supply", function()
+    -- (a) Bait-auction trap in Pass 1:
+    -- Baseline free craft uses 93001 @ 500c (qty 200) across 20 points (10000c).
+    -- Paid pattern (book 93003 @ 5000c) uses 93002 @ 10c with UNKNOWN quantity (qty = nil).
+    -- Treating unknown quantity as infinite makes savings look like 20*490 = 9800c > 5000c book.
+    local recBase = { n = "Known Mat Craft", i = 93008, sp = 993001, src = "a", k = { 1, 25, 30, 35 }, rg = { 93001, 1 } }
+    local recBait = { n = "Unknown Bait Pat", i = 93009, sp = 993002, src = "b", book = 93003, k = { 1, 25, 30, 35 }, rg = { 93002, 1 } }
+
+    withTempProf("test_unknown_qty_bait", { recBase, recBait }, function()
+        setAH(93001, 500, 200)
+        setAH(93002, 10, nil) -- flat price, no available count in Auctionator history
+        setAH(93003, 5000, 1)
+
+        local plan = assert(ns.Planner.Build("test_unknown_qty_bait", 1, 21))
+        eq(#plan.gaps, 0, "no gaps")
+        for _, a in ipairs(plan.acquire) do
+            ok(a.rec ~= recBait, "Pass 1 must not buy paid pattern relying on unknown-quantity AH reagent")
+        end
+    end)
+
+    -- (b) Vendor spill: item with cheap unknown-qty AH price (10c) and vendor fallback (100c).
+    -- Planner must not assume all 20 units are available on the AH at 10c.
+    local recSpill = { n = "Vendor Fallback Craft", i = 93019, sp = 993003, src = "a", k = { 1, 25, 30, 35 }, rg = { 93004, 1 } }
+    withTempProf("test_unknown_qty_spill", { recSpill }, function()
+        setAH(93004, 10, nil)
+        mockVendor[93004] = 100
+
+        local plan = assert(ns.Planner.Build("test_unknown_qty_spill", 1, 21))
+        eq(#plan.gaps, 0, "no gaps with vendor fallback")
+        local row = assert(findShopRow(plan, 93004), "reagent in shopping list")
+        ok(row.ah < 20, "unknown-quantity AH supply must be capped below full 20 units (got ah=" .. tostring(row.ah) .. ")")
+        ok(row.vendor > 0, "remaining units spill to vendor when AH quantity is unknown")
+    end)
+end)
+
+test("issue #37: Step 3 flags AH reagent with unknown quantity as supply unknown", function()
+    local recSingle = { n = "Single Mystery Craft", i = 93029, sp = 993004, src = "a", k = { 1, 10, 15, 20 }, rg = { 93010, 1 } }
+    withTempProf("test_unknown_qty_flag", { recSingle }, function()
+        mockItemName[93010] = "Mystery Dust"
+        setAH(93010, 100, nil) -- flat price, unknown AH quantity
+
+        local plan = assert(ns.Planner.Build("test_unknown_qty_flag", 1, 2))
+        eq(#plan.gaps, 0, "no gaps for 1-unit craft")
+        local row = assert(findShopRow(plan, 93010), "Mystery Dust in shopping list")
+        eq(row.ah, 1, "buys 1 Mystery Dust on AH")
+        eq(row.ahQty, nil, "ahQty remains nil when quantity is unknown")
+
+        local lines = ns.UI.Render(plan)
+        local sawUnknown = false
+        for _, l in ipairs(lines) do
+            if l.text and stripColor(l.text):lower():find("supply unknown", 1, true) then
+                sawUnknown = true
+            end
+            if l.cols then
+                for _, c in ipairs(l.cols) do
+                    if stripColor(c[1]):lower():find("supply unknown", 1, true) then
+                        sawUnknown = true
+                    end
+                end
+            end
+        end
+        ok(sawUnknown, "Step 3 must explicitly flag unknown-quantity AH reagent as supply unknown")
+    end)
+end)
+
+test("issue #37: IncrementalScan.Events.ScanComplete (Scan.BrowseScan) invalidates only seen items even at same price", function()
+    -- Capture depth for Linen Cloth (2589) and Silk Cloth (4306).
+    fireCommoditySearch(2589, { { 50, 5 }, { 500, 100 } })
+    fireCommoditySearch(4306, { { 100, 5 }, { 400, 50 } })
+
+    -- Browse scan finishes and reports ONLY Silk Cloth (4306) at the EXACT SAME minPrice (100) and qty (55).
+    -- Under strict per-item invalidation, Silk Cloth tiers must be cleared while Linen Cloth keeps its tiers.
+    fakeNow = fakeNow + 300
+    Auctionator.SavedState.TimeOfLastBrowseScan = fakeNow
+    Auctionator.EventBus:Fire(nil, Auctionator.IncrementalScan.Events.ScanComplete, {
+        { itemKey = { itemID = 4306 }, minPrice = 100, totalQuantity = 55 },
+    })
+
+    local pSilk, _, qSilk, tiersSilk = ns.Prices.AH(4306)
+    eq(pSilk, 100, "seen Silk Cloth falls back to flat Auctionator price 100c")
+    eq(qSilk, 55, "seen Silk Cloth keeps Auctionator qty 55")
+    eq(tiersSilk, nil, "seen Silk Cloth tiers invalidated even when minPrice/qty matched")
+
+    local pLinen, _, qLinen, tiersLinen = ns.Prices.AH(2589)
+    eq(pLinen, 50, "unseen Linen Cloth keeps min price 50c")
+    eq(qLinen, 105, "unseen Linen Cloth keeps total tiered qty 105")
+    ok(tiersLinen and #tiersLinen == 4, "unseen Linen Cloth keeps captured order-book tiers")
+end)
+
+test("issue #37: depthEntry edge cases (no Auctionator price, newly appearing price, legacy entry, newer day)", function()
+    -- (a) Live commodity search for an item absent from Auctionator DB (aucP = false):
+    -- an unrelated later browse scan must keep its tiers when Auctionator still has no price.
+    mockCommodityResults[2589] = { { unitPrice = 50, quantity = 5 }, { unitPrice = 500, quantity = 100 } }
+    onEvent(frames[1], "COMMODITY_SEARCH_RESULTS_UPDATED", 2589)
+    eq(ns.db.ahDepth.TestRealm.items[2589].aucP, false, "absent Auctionator price recorded as false")
+
+    fakeNow = fakeNow + 300
+    Auctionator.SavedState.TimeOfLastBrowseScan = fakeNow
+    local p1, _, q1, t1 = ns.Prices.AH(2589)
+    eq(p1, 50, "keeps captured min price when Auctionator still has no price")
+    eq(q1, 105, "keeps captured qty when Auctionator still has no price")
+    ok(t1 and #t1 == 4, "keeps captured tiers when Auctionator still has no price")
+
+    -- Once Auctionator later gains a price (even matching tiers[1] = 50), aucP == false invalidates old tiers.
+    setAH(2589, 50, 105, 0)
+    local p2, _, q2, t2 = ns.Prices.AH(2589)
+    eq(p2, 50, "uses new Auctionator price")
+    eq(q2, 105, "uses new Auctionator qty")
+    eq(t2, nil, "invalidates tiers once item newly appears in Auctionator after capture")
+
+    -- (b) Legacy saved depth entry (no aucP/aucQ): keeps tiers when aucPrice == tiers[1], invalidates if changed.
+    ns.db.ahDepth.TestRealm.items[4306] = { t = fakeNow - 600, tiers = { 100, 5, 400, 50 } }
+    setAH(4306, 100, 55, 0)
+    local _, _, _, tLegacyKeep = ns.Prices.AH(4306)
+    ok(tLegacyKeep and #tLegacyKeep == 4, "legacy entry kept when Auctionator price matches tiers[1]")
+    setAH(4306, 120, 55, 0)
+    local _, _, _, tLegacyDrop = ns.Prices.AH(4306)
+    eq(tLegacyDrop, nil, "legacy entry invalidated when Auctionator price differs from tiers[1]")
+
+    -- (c) Newer Auctionator day (aucAge < depthAge) invalidates even with same price & qty.
+    fireCommoditySearch(2589, { { 50, 5 }, { 500, 100 } })
+    fakeNow = fakeNow + 86400 + 300 -- 1 day later (depthAge = 1)
+    Auctionator.SavedState.TimeOfLastBrowseScan = fakeNow
+    setAH(2589, 50, 105, 0) -- seen today (aucAge = 0 < depthAge = 1)
+    local _, _, _, tNewDay = ns.Prices.AH(2589)
+    eq(tNewDay, nil, "newer Auctionator day invalidates older-day tiers even at identical price/qty")
+end)
+
+test("issue #37: unknownSupply is separated from thin, sorts first, enforces unknownQtyCap=1, and survives freeze/thaw", function()
+    eq(ns.db.opts.unknownQtyCap, 1, "unknownQtyCap defaults to 1")
+    local recMix = {
+        n = "Mixed Known Unknown", i = 93039, sp = 993005, src = "a",
+        k = { 1, 10, 15, 20 }, rg = { 93031, 1, 93032, 1 },
+    }
+    withTempProf("test_unknown_sort", { recMix }, function()
+        mockItemName[93031] = "Unknown Cheap Mat"
+        mockItemName[93032] = "Known Costly Mat"
+        setAH(93031, 50, nil)   -- unknown quantity (capped at 1)
+        setAH(93032, 5000, 500) -- plentiful known quantity, much pricier
+
+        -- 1 -> 2 needs 1 of each: succeeds, flags Unknown Cheap Mat as unknownSupply (not thin), sorts it first
+        local plan = assert(ns.Planner.Build("test_unknown_sort", 1, 2))
+        eq(#plan.gaps, 0, "1-unit craft succeeds under unknownQtyCap=1")
+        eq(plan.shopping[1].item, 93031, "unknownSupply row sorts ahead of costlier unflagged row")
+        eq(plan.shopping[1].unknownSupply, true, "unknownSupply flag set")
+        eq(plan.shopping[1].thin, false, "thin flag not set when quantity is unknown")
+        eq(plan.shopping[2].item, 93032, "unflagged row sorts second")
+        eq(plan.shopping[2].unknownSupply, false, "known-supply row has unknownSupply=false")
+
+        -- Rendered row shows (supply unknown) and legend, without misleading thin ! legend
+        local lines = ns.UI.Render(plan)
+        local cols = assert(findMaterialRowCols(lines, "Unknown Cheap Mat"), "material row rendered")
+        local col1 = stripColor(cols[1][1])
+        ok(col1:find("(supply unknown)", 1, true), "item row displays (supply unknown): " .. col1)
+        ok(not col1:find("^! "), "item row does not show thin ! prefix: " .. col1)
+
+        -- Freeze/thaw preserves unknownSupply flag and rendered label
+        local frozen = ns.UI._freeze(plan, "test_unknown_sort")
+        local thawed = ns.UI._thaw(frozen, ns.UI._byKey("test_unknown_sort"))
+        eq(thawed.shopping[1].unknownSupply, true, "thawed row preserves unknownSupply")
+        local cols2 = assert(findMaterialRowCols(ns.UI.Render(thawed), "Unknown Cheap Mat"))
+        eq(stripColor(cols2[1][1]), col1, "thawed rendering matches")
+
+        -- 1 -> 3 needs 2 units of 93031: capped at 1 -> second skill point is a gap (not infinite)
+        local plan2 = assert(ns.Planner.Build("test_unknown_sort", 1, 3))
+        eq(#plan2.gaps, 1, "unknownQtyCap=1 stops after 1 unit instead of assuming infinite supply")
+    end)
 end)
 
 -- Summary ------------------------------------------------------------------

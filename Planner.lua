@@ -133,7 +133,8 @@ function Ctx:Supply(item)
     if st then return st end
     local ah, age, qty, tiers = ns.Prices.AH(item)
     local vendor, seed = ns.Prices.Vendor(item)
-    local ahQty = ah and (qty or INF) or 0
+    local cap = (ns.db and ns.db.opts and ns.db.opts.unknownQtyCap) or 1
+    local ahQty = ah and (qty or cap) or 0
     st = {
         ah = ah, age = age, ahQty = ahQty, qtyKnown = qty ~= nil,
         tiers = tiers or (ah and { ah, ahQty } or nil),
@@ -1300,7 +1301,8 @@ function Planner.Build(prof, startSkill, target, planned)
                 }
                 row.ahCost = ahCost
                 row.vendorCost = row.vendor * (st.vendor or 0)
-                row.thin = row.ah > 0 and (not st.qtyKnown or row.ah > st.ahQty * thinRatio)
+                row.unknownSupply = row.ah > 0 and not st.qtyKnown
+                row.thin = row.ah > 0 and st.qtyKnown and row.ah > st.ahQty * thinRatio
                 row.stale = row.ah > 0 and st.age and st.age >= 1
                 totals.ah = totals.ah + row.ahCost
                 totals.vendor = totals.vendor + row.vendorCost
@@ -1308,7 +1310,9 @@ function Planner.Build(prof, startSkill, target, planned)
             end
         end
         table.sort(shopping, function(a, b)
-            if a.thin ~= b.thin then return a.thin end
+            local af = (a.thin or a.unknownSupply) and true or false
+            local bf = (b.thin or b.unknownSupply) and true or false
+            if af ~= bf then return af end
             return (a.ahCost + a.vendorCost) > (b.ahCost + b.vendorCost)
         end)
         for _, a in ipairs(acquire) do totals.recipes = totals.recipes + (a.cost or 0) end

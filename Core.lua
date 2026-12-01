@@ -22,6 +22,7 @@ local DB_DEFAULTS = {
         avoidGreen = true,   -- don't plan green crafts unless nothing else covers a skill point
         maxAgeDays = 3,      -- ignore AH prices older than this many days
         thinRatio = 0.5,     -- flag a reagent when the plan needs more than this share of the listed supply
+        unknownQtyCap = 1,   -- conservative AH supply cap when Auctionator has a price but no listed quantity
         ahCut = 0.05,
     },
 }

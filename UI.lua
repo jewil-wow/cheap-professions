@@ -354,7 +354,7 @@ local function render(plan)
         { MUT .. "Item" .. R, C1, CW1, "LEFT" }, { MUT .. "Quantity" .. R, C2, CW2, "RIGHT" },
         { MUT .. "Cost per Item" .. R, C3, CW3, "RIGHT" }, { MUT .. "Total Cost" .. R, C4, CW4, "RIGHT" },
     }, nil, "top")
-    local grand, anyThin, anySeed, anyBags = 0, false, false, false
+    local grand, anyThin, anyUnknown, anySeed, anyBags = 0, false, false, false, false
     for _, row in ipairs(plan.shopping) do
         local qty = row.ah + row.vendor
         local total = row.ahCost + row.vendorCost
@@ -363,6 +363,7 @@ local function render(plan)
         if row.thin then name = RED .. "! " .. R .. name; anyThin = true end
         if row.vendor > 0 and row.ah == 0 then name = name .. GRY .. " (vendor)" .. R end
         if bags > 0 then name = name .. GRN .. (" (+%d from bags)"):format(bags) .. R; anyBags = true end
+        if row.unknownSupply then name = name .. ORA .. " (supply unknown)" .. R; anyUnknown = true end
         if row.stale then name = name .. RED .. (" price was %dd old when planned"):format(row.age) .. R end
         local seed = row.vendor > 0 and row.seed
         if seed then anySeed = true end
@@ -422,6 +423,7 @@ local function render(plan)
     }, nil, true)
     local notes = {}
     if anyThin then notes[#notes + 1] = "! = the plan needs much of what's listed; it may sell out, so buy these first" end
+    if anyUnknown then notes[#notes + 1] = "supply unknown = Auctionator has no listed quantity for this item; verify on the AH before buying" end
     if anySeed then notes[#notes + 1] = "~ = approximate vendor price" end
     if anyBags then notes[#notes + 1] = "items from your bags are free and not counted" end
     if #notes > 0 then add(GRY .. table.concat(notes, ". ") .. "." .. R) end

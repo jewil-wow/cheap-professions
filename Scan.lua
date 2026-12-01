@@ -241,6 +241,19 @@ local function realmDepth()
     return r
 end
 
+local function makeDepthEntry(itemID, now, tiers)
+    local aucP, _, aucQ
+    if ns.Prices and ns.Prices.AuctionatorSnapshot then
+        aucP, _, aucQ = ns.Prices.AuctionatorSnapshot(itemID)
+    end
+    return {
+        t = now,
+        tiers = tiers,
+        aucP = aucP or false,
+        aucQ = aucQ or false,
+    }
+end
+
 -- Process Auctionator's full-scan results (ModernAH replicateInfo or LegacyAH auctionInfo).
 function Scan.FullScan(scanData)
     if type(scanData) ~= "table" or #scanData == 0 or not ns.db then return end
@@ -265,11 +278,28 @@ function Scan.FullScan(scanData)
     local items = {}
     for itemID, byPrice in pairs(byItem) do
         local tiers = buildTiers(byPrice)
-        if tiers then items[itemID] = { t = now, tiers = tiers } end
+        if tiers then items[itemID] = makeDepthEntry(itemID, now, tiers) end
     end
     local r = realmDepth()
     r.items = items
     r.updatedAt = now
+end
+
+-- Invalidate captured order-book tiers only for items seen in an Auctionator browse scan.
+function Scan.BrowseScan(rawScan)
+    if type(rawScan) ~= "table" or #rawScan == 0 or not ns.db then return end
+    local all = ns.db.ahDepth
+    local realm = type(all) == "table" and all[ns.RealmKey()]
+    local items = realm and realm.items
+    if type(items) ~= "table" then return end
+    for i = 1, #rawScan do
+        local entry = rawScan[i]
+        local itemKey = entry and entry.itemKey
+        local itemID = (type(itemKey) == "table" and itemKey.itemID) or (entry and entry.itemID)
+        if itemID and items[itemID] then
+            items[itemID] = nil
+        end
+    end
 end
 
 function Scan.CommoditySearch(itemID)
@@ -288,7 +318,7 @@ function Scan.CommoditySearch(itemID)
     if not tiers then return end
     local now = time and time() or 0
     local r = realmDepth()
-    r.items[itemID] = { t = now, tiers = tiers }
+    r.items[itemID] = makeDepthEntry(itemID, now, tiers)
     r.updatedAt = now
 end
 
@@ -312,7 +342,7 @@ function Scan.ItemSearch(itemKey)
     if not tiers then return end
     local now = time and time() or 0
     local r = realmDepth()
-    r.items[itemID] = { t = now, tiers = tiers }
+    r.items[itemID] = makeDepthEntry(itemID, now, tiers)
     r.updatedAt = now
 end
 
@@ -329,4 +359,16 @@ if Auctionator and Auctionator.EventBus and Auctionator.FullScan
         end,
     }
     Auctionator.EventBus:Register(fullScanListener, { Auctionator.FullScan.Events.ScanComplete })
+end
+
+if Auctionator and Auctionator.EventBus and Auctionator.IncrementalScan
+    and Auctionator.IncrementalScan.Events and Auctionator.IncrementalScan.Events.ScanComplete then
+    local browseScanListener = {
+        ReceiveEvent = function(_, eventName, rawScan)
+            if eventName == Auctionator.IncrementalScan.Events.ScanComplete then
+                Scan.BrowseScan(rawScan)
+            end
+        end,
+    }
+    Auctionator.EventBus:Register(browseScanListener, { Auctionator.IncrementalScan.Events.ScanComplete })
 end

@@ -31,8 +31,29 @@ function Prices.LastScanTime()
     return t
 end
 
+-- Current Auctionator flat price, age (days), and newest history available count for itemID.
+local function auctionatorFlat(itemID)
+    if not API then return nil, nil, nil end
+    local ok, price = pcall(API.GetAuctionPriceByItemID, addonName, itemID)
+    if not ok or type(price) ~= "number" or price <= 0 then return nil, nil, nil end
+    local _, age = pcall(API.GetAuctionAgeByItemID, addonName, itemID)
+    if type(age) ~= "number" then age = nil end
+    local qty
+    local db = Auctionator.Database
+    if db and db.GetPriceHistory then
+        local okH, hist = pcall(db.GetPriceHistory, db, tostring(itemID))
+        if okH and hist then
+            for _, h in ipairs(hist) do -- newest first
+                if h.available then qty = h.available break end
+            end
+        end
+    end
+    return price, age, qty
+end
+Prices.AuctionatorSnapshot = auctionatorFlat
+
 -- Fresh captured order-book depth entry for itemID on this realm, or nil when absent,
--- expired past maxAgeDays, or superseded by a newer Auctionator scan.
+-- expired past maxAgeDays, or superseded by a newer Auctionator scan that touched this item.
 local function depthEntry(itemID)
     local all = ns.db and ns.db.ahDepth
     if type(all) ~= "table" then return end
@@ -45,9 +66,26 @@ local function depthEntry(itemID)
     local ageSec = math.max(0, now - ts)
     local maxAge = ns.db.opts and ns.db.opts.maxAgeDays
     if maxAge and ageSec > maxAge * 86400 then return end
+    local depthAge = math.floor(ageSec / 86400)
     local lastAuc = Prices.LastAuctionatorScanTime()
-    if lastAuc and lastAuc > ts + 60 then return end
-    return entry, math.floor(ageSec / 86400)
+    if lastAuc and lastAuc > ts + 60 then
+        local aucPrice, aucAge, aucQty = auctionatorFlat(itemID)
+        if aucPrice ~= nil then
+            if aucAge ~= nil and aucAge < depthAge then return end
+            if entry.aucP == false then return end
+            if type(entry.aucP) == "number" then
+                if aucPrice ~= entry.aucP then return end
+            elseif entry.aucP == nil then
+                if aucPrice ~= entry.tiers[1] then return end
+            end
+            if entry.aucQ == false then
+                if aucQty ~= nil then return end
+            elseif type(entry.aucQ) == "number" then
+                if aucQty ~= entry.aucQ then return end
+            end
+        end
+    end
+    return entry, depthAge
 end
 
 -- Lowest AH buyout, its age in days, total quantity listed, and optional per-price-tier
@@ -64,22 +102,9 @@ function Prices.AH(itemID)
             return tiers[1], depthAge, total, tiers
         end
     end
-    if not API then return end
-    local ok, price = pcall(API.GetAuctionPriceByItemID, addonName, itemID)
-    if not ok or not price or price <= 0 then return end
-    local _, age = pcall(API.GetAuctionAgeByItemID, addonName, itemID)
-    if type(age) ~= "number" then age = nil end
+    local price, age, qty = auctionatorFlat(itemID)
+    if not price then return end
     if age and age > ns.db.opts.maxAgeDays then return end
-    local qty
-    local db = Auctionator.Database
-    if db and db.GetPriceHistory then
-        local okH, hist = pcall(db.GetPriceHistory, db, tostring(itemID))
-        if okH and hist then
-            for _, h in ipairs(hist) do -- newest first
-                if h.available then qty = h.available break end
-            end
-        end
-    end
     return price, age, qty
 end
 

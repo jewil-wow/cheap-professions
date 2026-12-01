@@ -69,7 +69,7 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
   - Take an undo mark at the start of every commit and revert on failure (or assert in tests that a committed step never fails after its dry run succeeded).
   - **Done when:** Unit test that forces a commit to fail mid-craft leaves supply cursors unchanged and the shopping list matches the sum of step materials.
 
-- [ ] **#37 Unknown AH quantity is treated as infinite supply** (`Planner.lua`, `Prices.lua`)
+- [x] **#37 Unknown AH quantity is treated as infinite supply** (`Planner.lua`, `Prices.lua`)
   - `Ctx:Supply` sets `ahQty = ah and (qty or INF)`. When captured order-book tiers are missing or discarded (older than `maxAgeDays`, or older than *any* later Auctionator scan per `depthEntry`) and Auctionator's price history has no `available` count, the planner assumes unlimited stock at the lowest buyout — bypassing the bait-auction protection from #17/#23.
   - Unverified: an Auctionator browse scan that doesn't cover the plan's reagents still bumps `TimeOfLastBrowseScan` and invalidates all captured tiers.
   - Options: invalidate tiers per item (only when the newer scan actually saw that item), treat unknown quantity as a conservative cap, and/or flag those reagents in Step 3 as "supply unknown".
