@@ -3283,6 +3283,217 @@ test("issue #23: Pass 2 pruning drops break-even patterns and handles grey prep 
     end)
 end)
 
+
+-- Issue #36: failed commits must roll back all supply cursors and prep/consumed metadata.
+local function hasLocalInFrame(level, name, wantVal)
+    local i = 1
+    while true do
+        local k, v = debug.getlocal(level + 1, i)
+        if not k then return false end
+        if k == name then
+            if wantVal == nil then return true end
+            return v == wantVal
+        end
+        i = i + 1
+    end
+end
+
+test("issue #36: failed PointCost commit reverts supply cursors, stock, prep state, and matches shopping list", function()
+    -- Skill 9:  recMakeStock crafts 1x StockItem (92005, sell 100c) using 1x CheapMat (92006 @ 10c).
+    -- Skill 10: recFail passes dry run (crafts=1), then fails mid-commit (crafts=2) on ScarceMat (92003)
+    --           after committing StockItem (stock), BagAHMat (bags+AH), VendorMat (vendor), and
+    --           PrepInter (prep-crafted by trainer recipe recPrepMaker using PrepBase).
+    -- Skill 11: recNext needs 2x BagAHMat and 2x PrepBase — succeeds only if skill 10 fully reverted.
+    local recMakeStock = { n = "Make Stock", i = 92005, sp = 992001, src = "a", k = { 9, 10, 10, 10 }, rg = { 92006, 1 } }
+    local recPrepMaker = { n = "Prep Maker", i = 92002, sp = 992002, src = "t", k = { 1, 5, 7, 9 },    rg = { 92004, 2 } }
+    local recFail      = { n = "Mid Fail",   i = 92007, sp = 992003, src = "a", k = { 10, 11, 11, 11 },
+        rg = { 92005, 1, 92001, 2, 92008, 1, 92002, 1, 92003, 1 } }
+    local recNext      = { n = "Next Step",  i = 92009, sp = 992004, src = "a", k = { 11, 15, 18, 20 },
+        rg = { 92001, 2, 92004, 2 } }
+
+    withTempProf("test_commit_rollback_point", { recMakeStock, recPrepMaker, recFail, recNext }, function()
+        ns.db.trainer.test_commit_rollback_point = {
+            [ns.RecipeKey(recPrepMaker)] = { skill = 1, cost = 0 },
+        }
+        mockSellPrice[92005] = 100
+        setAH(92006, 10, 10)   -- CheapMat
+        mockBags[92001] = 2    -- BagAHMat: 2 in bags + 2 on AH
+        setAH(92001, 100, 2)
+        mockVendor[92008] = 15 -- VendorMat
+        setAH(92004, 50, 4)    -- PrepBase: 4 on AH (enough for 2 prep crafts OR 1 prep + recNext)
+        setAH(92003, 10, 1)    -- ScarceMat: only 1 on AH (passes crafts=1, fails crafts=2)
+
+        local forcedFail = 0
+        local origChance = ns.Planner.Chance
+        ns.Planner.Chance = function(rec, s)
+            if rec == recFail and hasLocalInFrame(2, "commit", true) then
+                forcedFail = forcedFail + 1
+                return 0.5 -- crafts = 2 during commit -> commits first 4 reagents, fails on ScarceMat
+            end
+            return origChance(rec, s)
+        end
+        local okRun, planOrErr = pcall(ns.Planner.Build, "test_commit_rollback_point", 9, 12)
+        ns.Planner.Chance = origChance
+        assert(okRun, planOrErr)
+        local plan = assert(planOrErr)
+
+        ok(forcedFail > 0, "forced mid-commit failure in PointCost actually triggered")
+        eq(#plan.gaps, 1, "only skill 10 should gap; skill 11 must not starve from leaked supply")
+        eq(plan.gaps[1], 10, "gap is at skill 10")
+        eq(#plan.steps, 2, "both skill 9 and skill 11 steps planned")
+        eq(plan.steps[1].rec, recMakeStock, "step 1 is Make Stock")
+        eq(plan.steps[2].rec, recNext, "step 2 is Next Step")
+        eq(plan.steps[1].keep, nil, "StockItem usedStock reverted so step 1 is not marked kept")
+        near(plan.totals.sale, 100, 1e-6, "StockItem retains full 100c leftover sale value")
+
+        -- Shopping list must exactly match the sum of materials for step 1 + step 2
+        local rCheap = assert(findShopRow(plan, 92006), "CheapMat in shopping")
+        eq(rCheap.ah, 1, "bought 1 CheapMat for step 1")
+        local rBagAH = assert(findShopRow(plan, 92001), "BagAHMat in shopping")
+        eq(rBagAH.bags, 2, "used 2 bagged BagAHMat for step 2")
+        eq(rBagAH.ah, 0, "did not leak AH BagAHMat from failed step 10")
+        local rPrepBase = assert(findShopRow(plan, 92004), "PrepBase in shopping")
+        eq(rPrepBase.ah, 2, "bought only 2 PrepBase for step 2 (not 4 leaked from failed prep)")
+        eq(findShopRow(plan, 92008), nil, "VendorMat from failed step 10 not in shopping")
+        eq(findShopRow(plan, 92003), nil, "ScarceMat not in shopping")
+        eq(plan.totals.ah, 110, "AH total = 10c CheapMat + 100c PrepBase")
+        eq(plan.totals.vendor, 0, "no leaked vendor spend")
+        eq(#plan.crafted, 0, "no leaked prepTotal entries in plan.crafted")
+        eq(#plan.acquire, 0, "no leaked prepRec trainer recipe in plan.acquire")
+    end)
+end)
+
+test("issue #36: failed nested prep commit in ReagentCost hybrid path reverts partial supply and prep state", function()
+    -- recOuter (skill 50) needs 2x InterA (92010): 1 from bags (direct hybrid commit), 1 prep-crafted
+    -- by recMakerA (scanned yield=2 -> 0.5 crafts -> 1 Base1 + 1 Base2).
+    -- During ReagentCost's hybrid commit loop, yield drops to 1 -> crafts=1 -> commits 2 Base1,
+    -- then hits INF on Base2 (only 1 on AH).
+    -- Skill 51 (recFollow) needs 1x InterA and 2x Base1 — succeeds only if hybrid commit fully reverted.
+    local recMakerA = { n = "Maker A",   i = 92010, sp = 992011, src = "t", k = { 1, 10, 20, 30 },  rg = { 92011, 2, 92012, 2 } }
+    local recOuter  = { n = "Outer 50",  i = 92018, sp = 992012, src = "a", k = { 50, 51, 51, 51 }, rg = { 92010, 2 } }
+    local recFollow = { n = "Follow 51", i = 92019, sp = 992013, src = "a", k = { 51, 52, 52, 52 }, rg = { 92010, 1, 92011, 2 } }
+
+    withTempProf("test_commit_rollback_prep", { recMakerA, recOuter, recFollow }, function()
+        ns.db.trainer.test_commit_rollback_prep = {
+            [ns.RecipeKey(recMakerA)] = { skill = 1, cost = 0 },
+        }
+        ns.db.yields.test_commit_rollback_prep = {
+            [ns.RecipeKey(recMakerA)] = 2,
+        }
+        mockBags[92010] = 1  -- 1 InterA in bags
+        setAH(92011, 50, 2)  -- Base1: exact 2 on AH
+        setAH(92012, 50, 1)  -- Base2: exact 1 on AH (enough at yield=2, INF at yield=1)
+
+        local forcedFail = 0
+        local origRecipeKey = ns.RecipeKey
+        ns.RecipeKey = function(rec)
+            -- Frame 2 = yieldOf, frame 3 = Ctx:ReagentCost; craftActual exists only in hybrid commit loop.
+            if rec == recMakerA and hasLocalInFrame(3, "craftActual") then
+                forcedFail = forcedFail + 1
+                return "__force_yield_miss__"
+            end
+            return origRecipeKey(rec)
+        end
+        local okRun, planOrErr = pcall(ns.Planner.Build, "test_commit_rollback_prep", 50, 52)
+        ns.RecipeKey = origRecipeKey
+        assert(okRun, planOrErr)
+        local plan = assert(planOrErr)
+
+        ok(forcedFail > 0, "forced mid-commit failure in ReagentCost hybrid loop actually triggered")
+        eq(#plan.gaps, 1, "only skill 50 gaps; skill 51 sees reverted bags and AH supply")
+        eq(plan.gaps[1], 50, "gap is at skill 50")
+        eq(#plan.steps, 1, "skill 51 Follow step planned")
+        eq(plan.steps[1].rec, recFollow, "step 1 is Follow 51")
+        local rInter = assert(findShopRow(plan, 92010), "InterA used from bags by skill 51")
+        eq(rInter.bags, 1, "bagged InterA reverted from failed skill 50 and used by skill 51")
+        eq(rInter.ah, 0, "0 AH InterA")
+        local rBase1 = assert(findShopRow(plan, 92011), "Base1 bought by skill 51")
+        eq(rBase1.ah, 2, "only 2 Base1 bought for skill 51 (not leaked by failed nested prep)")
+        eq(findShopRow(plan, 92012), nil, "Base2 not in shopping")
+        eq(plan.totals.ah, 100, "AH total = 2 * 50c = 100c")
+        eq(#plan.crafted, 0, "no leaked prepTotal in plan.crafted")
+        eq(#plan.acquire, 0, "no leaked Maker A in plan.acquire")
+    end)
+end)
+
+test("issue #36: failed OneCraft commit for a required tool reverts earlier reagents", function()
+    local recToolMaker = { n = "Tool Inter Maker", i = 92022, sp = 992021, src = "t", k = { 1, 5, 7, 9 }, rg = { 92023, 2, 92024, 2 } }
+    local recTool      = { n = "Required Tool",    i = 92020, sp = 992022, src = "a", k = { 1, 5, 7, 9 }, rg = { 92021, 2, 92022, 1 } }
+    local recLevel     = { n = "Level Step",       i = 92029, sp = 992023, src = "a", k = { 10, 15, 18, 20 }, rg = { 92021, 2, 92023, 2 } }
+
+    withTempProf("test_commit_rollback_tool", { recToolMaker, recTool, recLevel }, function()
+        ns.Data.requiredTools.test_commit_rollback_tool = {
+            { at = 10, item = 92020, boe = false },
+        }
+        ns.db.trainer.test_commit_rollback_tool = {
+            [ns.RecipeKey(recToolMaker)] = { skill = 1, cost = 0 },
+        }
+        ns.db.yields.test_commit_rollback_tool = {
+            [ns.RecipeKey(recToolMaker)] = 2,
+        }
+        setAH(92021, 100, 2) -- ToolMat1: exact 2 on AH
+        setAH(92023, 50, 2)  -- ToolBase1: exact 2 on AH
+        setAH(92024, 50, 1)  -- ToolBase2: exact 1 on AH (passes dry run at yield=2, fails commit at yield=1)
+
+        local forcedFail = 0
+        local origRecipeKey = ns.RecipeKey
+        ns.RecipeKey = function(rec)
+            if rec == recToolMaker and hasLocalInFrame(3, "craftActual") then
+                forcedFail = forcedFail + 1
+                return "__force_yield_miss__"
+            end
+            return origRecipeKey(rec)
+        end
+        local okRun, planOrErr = pcall(ns.Planner.Build, "test_commit_rollback_tool", 10, 11)
+        ns.RecipeKey = origRecipeKey
+        ns.Data.requiredTools.test_commit_rollback_tool = nil
+        assert(okRun, planOrErr)
+        local plan = assert(planOrErr)
+
+        ok(forcedFail > 0, "forced mid-commit failure in OneCraft tool actually triggered")
+        eq(#plan.tools, 1, "required tool entry recorded")
+        eq(plan.tools[1].action, "nomats", "failed tool commit falls back to nomats")
+        eq(#plan.gaps, 0, "leveling step at skill 10 succeeds after failed tool commit reverts supply")
+        eq(#plan.steps, 1, "one leveling step planned")
+        eq(plan.steps[1].rec, recLevel, "step is Level Step")
+        eq(assert(findShopRow(plan, 92021), "ToolMat1 in shopping").ah, 2, "only 2 ToolMat1 bought for Level Step")
+        eq(assert(findShopRow(plan, 92023), "ToolBase1 in shopping").ah, 2, "only 2 ToolBase1 bought for Level Step")
+        eq(findShopRow(plan, 92024), nil, "ToolBase2 not in shopping")
+        eq(plan.totals.ah, 300, "AH total = 2*100c + 2*50c = 300c")
+        eq(#plan.crafted, 0, "no leaked tool prep in plan.crafted")
+        eq(#plan.acquire, 0, "no leaked tool prep maker in plan.acquire")
+    end)
+end)
+
+test("issue #36: real Engineering tiered prep-craft commits cleanly in tranche order and matches shopping list", function()
+    -- Real in-app trigger (zero monkey-patching):
+    -- Skill 145->146 Small Seaforium Charge (chance 0.5 => 2 crafts) needs 4 Coarse Blasting Powder
+    -- + 2 Copper Modulators + 2 Light Leather + 2 Refreshing Spring Water.
+    -- Copper Modulator needs 2 Handful of Copper Bolts + 1 Copper Bar + 2 Linen Cloth.
+    -- Tiered Linen Cloth (2 @ 1c, 20 @ 2c) splits dry run into two 1-unit tranches (using 5 Copper
+    -- Bars + 1 AH Bolt). Replaying craft tranches in dry-run order commits cleanly with 0 gaps.
+    local seaforium = assert(findRecipe("engineering", "Small Seaforium Charge"))
+    ns.cdb.known.engineering = { [ns.RecipeKey(seaforium)] = true }
+    mockBags[6219] = 1 -- Arclight Spanner
+    setAH(4364, 100, 10) -- Coarse Blasting Powder
+    setAH(2318, 50, 10)  -- Light Leather
+    fireCommoditySearch(2840, { { 10, 4 }, { 30, 1 } })  -- Copper Bar: 4 @ 10c, 1 @ 30c
+    fireCommoditySearch(4359, { { 25, 2 } })             -- Handful of Copper Bolts: 2 @ 25c
+    fireCommoditySearch(2589, { { 1, 2 }, { 2, 20 } })   -- Linen Cloth: 2 @ 1c, 20 @ 2c
+
+    local plan = assert(ns.Planner.Build("engineering", 145, 146))
+    eq(#plan.gaps, 0, "no gaps when craft tranches replay in dry-run order")
+    eq(#plan.steps, 1, "single Small Seaforium Charge step committed")
+    eq(plan.steps[1].rec, seaforium, "committed Small Seaforium Charge")
+    eq(assert(findShopRow(plan, 4364), "Coarse Blasting Powder").ah, 4, "4 Coarse Blasting Powder")
+    eq(assert(findShopRow(plan, 2318), "Light Leather").ah, 2, "2 Light Leather")
+    eq(assert(findShopRow(plan, 2840), "Copper Bar").ah, 5, "all 5 Copper Bars accounted for (4 @ 10c + 1 @ 30c)")
+    eq(assert(findShopRow(plan, 4359), "Handful of Copper Bolts").ah, 1, "1 AH Bolt accounted for @ 25c")
+    eq(assert(findShopRow(plan, 2589), "Linen Cloth").ah, 4, "4 Linen Cloth (2 @ 1c + 2 @ 2c)")
+    eq(assert(findShopRow(plan, 159), "Refreshing Spring Water").vendor, 2, "2 vendor Refreshing Spring Water")
+    eq(plan.totals.ah, 601, "exact AH total = 400 + 100 + 70 + 25 + 6 = 601c")
+end)
+
 -- Summary ------------------------------------------------------------------
 local elapsed = os.clock() * 1000
 realPrint(("\n%d passed, %d failed%s (%.0f ms)"):format(

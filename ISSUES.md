@@ -63,7 +63,7 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
   - Check `select(2, ns.CharSkill(plan.prof))` (stored on the plan) and skip rank banners already below/at `maxRank`.
   - **Done when:** Planning `125 -> 225` with `maxRank == 225` omits the 150 banner.
 
-- [ ] **#36 Failed commit leaks supply and drops materials from the shopping list** (`Planner.lua`)
+- [x] **#36 Failed commit leaks supply and drops materials from the shopping list** (`Planner.lua`)
   - `Ctx:PointCost(rec, s, true)` sets no undo mark, so if one reagent's committed `ReagentCost` returns `INF` after earlier reagents were committed, their `st.used*` / `stock` changes stay applied. `record` then returns `false` (the point becomes a gap) and discards `ctx.sink`, so those already-consumed materials never reach the shopping list, while later steps see reduced supply. The same applies to nested prep commits in the hybrid path of `Ctx:ReagentCost` (returns `INF` mid-loop without reverting).
   - Should be unreachable as long as dry run and commit agree (#4), but the dry-run/commit duplication (fast + hybrid path × eval + commit) makes divergence easy to reintroduce.
   - Take an undo mark at the start of every commit and revert on failure (or assert in tests that a committed step never fails after its dry run succeeded).

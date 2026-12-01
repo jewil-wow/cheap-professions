@@ -292,7 +292,7 @@ local function buySplit(st, n)
     return ahCost, a, 0, minP, maxP
 end
 
--- Savepoint / undo stack for tentative supply usage during dry runs.
+-- Savepoint / undo stack for tentative supply usage during dry runs and atomic commits.
 function Ctx:SaveUsage(st)
     local u, n = self.undo, self.undoTop
     u[n + 1] = st
@@ -311,6 +311,14 @@ function Ctx:RevertUsage(mark)
         st.usedBags = u[i - 2]
         st.usedAH = u[i - 1]
         st.usedVendor = u[i]
+        u[i - 4] = nil
+    end
+    self.undoTop = mark
+end
+
+function Ctx:CommitUsage(mark)
+    local u = self.undo
+    for i = self.undoTop, mark + 1, -5 do
         u[i - 4] = nil
     end
     self.undoTop = mark
@@ -392,14 +400,14 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
             buyCost, a, v, ahMinP, ahMaxP = buySplit(st, rest)
             if buyCost == INF then return INF end
         end
+        if fromStock > 0 or fromBags > 0 or a > 0 or v > 0 then
+            self:SaveUsage(st)
+            st.usedStock = st.usedStock + fromStock
+            st.usedBags = st.usedBags + fromBags
+            st.usedAH = st.usedAH + a
+            st.usedVendor = st.usedVendor + v
+        end
         if not commit then
-            if fromStock > 0 or fromBags > 0 or a > 0 or v > 0 then
-                self:SaveUsage(st)
-                st.usedStock = st.usedStock + fromStock
-                st.usedBags = st.usedBags + fromBags
-                st.usedAH = st.usedAH + a
-                st.usedVendor = st.usedVendor + v
-            end
             local cost = buyCost
             if fromStock > 1e-9 and self.demand then
                 local surplus = math.max(0, (st.stock - stockBefore) - self:FutureNeed(item, s))
@@ -411,13 +419,12 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
             end
             return cost
         end
-        st.usedStock = st.usedStock + fromStock
-        st.usedBags = st.usedBags + fromBags
-        st.usedAH = st.usedAH + a
-        st.usedVendor = st.usedVendor + v
         if self.makers[item] then
-            self.consumed[item] = self.consumed[item] or {}
-            addTo(self.consumed[item], s, qty)
+            local consumed = self.stepConsumed or self.consumed
+            if consumed then
+                consumed[item] = consumed[item] or {}
+                addTo(consumed[item], s, qty)
+            end
         end
         if depth == 0 and self.sink then
             local r = self.sink[item] or { qty = 0, cost = 0, stock = 0, bags = 0, ah = 0, vendor = 0, craft = 0,
@@ -446,7 +453,7 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
     local boughtAH, boughtVendor, buySpent = 0, 0, 0
     local ahMinP, ahMaxP
     local craftedQty, craftEvalCost = 0, 0
-    local craftedByRec, craftedOrder, blocked
+    local craftTranches, blocked
 
     while rem > 1e-9 do
         local buyP, buyAvail, isVendor = nextBuyTranche(st, st.usedAH)
@@ -490,12 +497,11 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
             else
                 craftEvalCost = craftEvalCost + c
                 craftedQty = craftedQty + take
-                if not craftedByRec then craftedByRec, craftedOrder = {}, {} end
-                if not craftedByRec[maker] then
-                    craftedOrder[#craftedOrder + 1] = maker
-                    craftedByRec[maker] = 0
+                if commit then
+                    craftTranches = craftTranches or {}
+                    craftTranches[#craftTranches + 1] = maker
+                    craftTranches[#craftTranches + 1] = take
                 end
-                craftedByRec[maker] = craftedByRec[maker] + take
                 rem = rem - take
             end
         end
@@ -518,21 +524,29 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
 
     self:RevertUsage(outerMark)
 
-    st.usedStock = st.usedStock + fromStock
-    st.usedBags = st.usedBags + fromBags
-    st.usedAH = st.usedAH + boughtAH
-    st.usedVendor = st.usedVendor + boughtVendor
+    if fromStock > 0 or fromBags > 0 or boughtAH > 0 or boughtVendor > 0 then
+        self:SaveUsage(st)
+        st.usedStock = st.usedStock + fromStock
+        st.usedBags = st.usedBags + fromBags
+        st.usedAH = st.usedAH + boughtAH
+        st.usedVendor = st.usedVendor + boughtVendor
+    end
     if self.makers[item] then
         -- remember when craftable items are consumed, to value earlier crafts of them
-        self.consumed[item] = self.consumed[item] or {}
-        addTo(self.consumed[item], s, qty)
+        local consumed = self.stepConsumed or self.consumed
+        if consumed then
+            consumed[item] = consumed[item] or {}
+            addTo(consumed[item], s, qty)
+        end
     end
 
     local craftActual = 0
-    if craftedOrder then
+    if craftTranches then
+        local prepSpentStart = self.prepSpent
+        local makerCrafts, makerOrder
         self.visiting[item] = true
-        for _, maker in ipairs(craftedOrder) do
-            local mQty = craftedByRec[maker]
+        for t = 1, #craftTranches, 2 do
+            local maker, mQty = craftTranches[t], craftTranches[t + 1]
             if mQty > 1e-9 then
                 local y = yieldOf(self.prof, maker)
                 local crafts = mQty / y
@@ -543,6 +557,8 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
                     local rc = self:ReagentCost(rg[j], rg[j + 1] * crafts, s, depth + 1, true)
                     if rc == INF then
                         self.visiting[item] = nil
+                        self.prepSpent = prepSpentStart
+                        self:RevertUsage(outerMark)
                         return INF
                     end
                     mActual = mActual + rc
@@ -556,15 +572,23 @@ function Ctx:ReagentCost(item, qty, s, depth, commit)
                     pi.qty, pi.crafts, pi.cost = pi.qty + mQty, pi.crafts + crafts, pi.cost + own
                     self.prepInfo[item] = pi
                 end
-                addTo(self.prep, item, mQty)
+                if self.prep then addTo(self.prep, item, mQty) end
                 if self.prepBatches then
-                    table.insert(self.prepBatches, { rec = maker, crafts = crafts, item = item })
+                    if not makerCrafts then makerCrafts, makerOrder = {}, {} end
+                    if not makerCrafts[maker] then
+                        makerOrder[#makerOrder + 1] = maker
+                        makerCrafts[maker] = 0
+                    end
+                    makerCrafts[maker] = makerCrafts[maker] + crafts
                 end
-                addTo(self.prepTotal, item, mQty)
-                self.prepRec[maker] = true
             end
         end
         self.visiting[item] = nil
+        if makerOrder then
+            for _, maker in ipairs(makerOrder) do
+                table.insert(self.prepBatches, { rec = maker, crafts = makerCrafts[maker], item = item })
+            end
+        end
     end
 
     local totalCost = buySpent + craftActual
@@ -596,14 +620,13 @@ function Ctx:PointCost(rec, s, commit)
     local ch = Planner.Chance(rec, s)
     if ch <= 0 then return INF end
     local crafts = 1 / ch
-    local mark
-    if not commit then mark = self.undoTop end
+    local mark = self.undoTop
     local c = 0
     local rg = rec.rg
     for j = 1, #rg, 2 do
         c = c + self:ReagentCost(rg[j], rg[j + 1] * crafts, s, 0, commit)
         if c == INF then
-            if mark then self:RevertUsage(mark) end
+            self:RevertUsage(mark)
             return INF
         end
     end
@@ -625,24 +648,23 @@ function Ctx:PointCost(rec, s, commit)
         credit = keep * repl + (made - keep) * saleU
         if commit then st.stock = st.stock + made end
     end
-    if mark then self:RevertUsage(mark) end
+    if commit then self:CommitUsage(mark) else self:RevertUsage(mark) end
     return c - credit, crafts, c, made
 end
 
 -- Materials cost of a single craft of rec at skill s (a required tool). Nothing made goes to stock.
 function Ctx:OneCraft(rec, s, commit)
-    local mark
-    if not commit then mark = self.undoTop end
+    local mark = self.undoTop
     local c = 0
     local rg = rec.rg
     for j = 1, #rg, 2 do
         c = c + self:ReagentCost(rg[j], rg[j + 1], s, 0, commit)
         if c == INF then
-            if mark then self:RevertUsage(mark) end
+            self:RevertUsage(mark)
             return INF
         end
     end
-    if mark then self:RevertUsage(mark) end
+    if commit then self:CommitUsage(mark) else self:RevertUsage(mark) end
     return c
 end
 
@@ -1056,16 +1078,25 @@ function Planner.Build(prof, startSkill, target, planned)
         local function record(pick, s, run, tool)
             local green = isGreen(pick, s)
             ctx.sink, ctx.prep, ctx.prepBatches, ctx.prepInfo = {}, {}, {}, {}
+            ctx.stepConsumed, ctx.prepSpent = {}, 0
             local crafts, matsCost, made = run()
-            local sink, prep, batches, prepInfo = ctx.sink, ctx.prep, ctx.prepBatches, ctx.prepInfo
-            ctx.prepInfo = nil
+            local sink, prep, batches, prepInfo, stepConsumed =
+                ctx.sink, ctx.prep, ctx.prepBatches, ctx.prepInfo, ctx.stepConsumed
+            ctx.prepInfo, ctx.stepConsumed = nil, nil
             ctx.sink, ctx.prep, ctx.prepBatches = nil, nil, nil
             if not crafts or matsCost == INF then return false end
+
+            for item, bySkill in pairs(stepConsumed) do
+                local dst = ctx.consumed[item]
+                if not dst then dst = {}; ctx.consumed[item] = dst end
+                for sk, q in pairs(bySkill) do addTo(dst, sk, q) end
+            end
 
             -- Prep crafts happen first, at the current skill, and may give skill-ups.
             local prepGain = {}
             local x = skill
             for _, b in ipairs(batches) do
+                ctx.prepRec[b.rec] = true
                 local g, left = 0, b.crafts
                 while left > 1e-9 do
                     local w = math.min(1, left)
@@ -1118,7 +1149,10 @@ function Planner.Build(prof, startSkill, target, planned)
                     end
                 end
             end
-            for item, q in pairs(prep) do addTo(cur.prep, item, q) end
+            for item, q in pairs(prep) do
+                addTo(cur.prep, item, q)
+                addTo(ctx.prepTotal, item, q)
+            end
             for item, pi in pairs(prepInfo) do
                 local c = cur.prepInfo[item] or { qty = 0, crafts = 0, cost = 0, rec = pi.rec }
                 c.qty, c.crafts, c.cost = c.qty + pi.qty, c.crafts + pi.crafts, c.cost + pi.cost
