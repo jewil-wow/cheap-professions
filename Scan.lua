@@ -30,6 +30,79 @@ local function onlyOne(list)
     return list and #list == 1 and list[1] or nil
 end
 
+local function getSpellName(spellID)
+    if not spellID then return end
+    if C_Spell and C_Spell.GetSpellName then
+        local ok, name = pcall(C_Spell.GetSpellName, spellID)
+        if ok and type(name) == "string" and name ~= "" then return name end
+    end
+    if GetSpellInfo then
+        local ok, name = pcall(GetSpellInfo, spellID)
+        if ok and type(name) == "string" and name ~= "" then return name end
+    end
+end
+
+local function getItemName(itemID)
+    if not itemID then return end
+    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    if not fn then return end
+    local ok, name = pcall(fn, itemID)
+    if ok and type(name) == "string" and name ~= "" then return name end
+end
+
+local function addUnique(map, key, rec)
+    local list = map[key]
+    if not list then
+        map[key] = { rec }
+    else
+        for i = 1, #list do
+            if list[i] == rec then return end
+        end
+        list[#list + 1] = rec
+    end
+end
+
+-- Build a fresh localized spell/item name lookup for `prof` (exact + ASCII lowercase).
+local function buildLocalNames(prof)
+    local exact, lower = {}, {}
+    for _, rec in ipairs(ns.Data.recipes[prof] or {}) do
+        local sname = getSpellName(rec.sp)
+        if sname then
+            addUnique(exact, sname, rec)
+            addUnique(lower, sname:lower(), rec)
+        end
+        local iname = getItemName(rec.i)
+        if iname then
+            addUnique(exact, iname, rec)
+            addUnique(lower, iname:lower(), rec)
+        end
+    end
+    return { exact = exact, lower = lower }
+end
+
+local function buildGlobalIndex()
+    local bySpell, byItem = {}, {}
+    for prof, list in pairs(ns.Data.recipes or {}) do
+        for _, rec in ipairs(list) do
+            if rec.sp then
+                if bySpell[rec.sp] == nil then
+                    bySpell[rec.sp] = { prof = prof, rec = rec }
+                else
+                    bySpell[rec.sp] = false
+                end
+            end
+            if rec.i then
+                if byItem[rec.i] == nil then
+                    byItem[rec.i] = { prof = prof, rec = rec }
+                else
+                    byItem[rec.i] = false
+                end
+            end
+        end
+    end
+    return { bySpell = bySpell, byItem = byItem }
+end
+
 local function tradeSkillProf()
     local C = C_TradeSkillUI
     if not C then return end
@@ -60,13 +133,18 @@ function Scan.TradeSkill()
     ns.db.yields[prof] = ns.db.yields[prof] or {}
     local yields = ns.db.yields[prof]
     local matched = 0
+    local localNames
     for _, id in ipairs(C.GetAllRecipeIDs() or {}) do
         local info = C.GetRecipeInfo(id)
         local okS, schem = pcall(C.GetRecipeSchematic, id, false)
         local out = okS and schem and schem.outputItemID
         local rec = ix.bySpell[id]
             or (out and onlyOne(ix.byItem[out]))
-            or (info and info.name and onlyOne(ix.byName[info.name:lower()]))
+        if not rec and info and info.name then
+            localNames = localNames or buildLocalNames(prof)
+            rec = onlyOne(localNames.exact[info.name] or localNames.lower[info.name:lower()])
+                or onlyOne(ix.byName[info.name:lower()])
+        end
         if rec then
             local key = ns.RecipeKey(rec)
             if info and info.learned then
@@ -114,63 +192,124 @@ local function trainerAlias(prof, lowerName)
     return td.aliasesLower[lowerName]
 end
 
-local function trainerItemID(i)
-    if not GetTrainerServiceItemLink then return end
-    local link = GetTrainerServiceItemLink(i)
-    return link and tonumber(link:match("item:(%d+)"))
-end
-
-local function trainerMatches(prof, i, name)
-    local ix = Scan.Index(prof)
-    local lower = name:lower()
-    local list = ix.byName[lower]
-    if not list then
-        local alias = trainerAlias(prof, lower)
-        if alias then list = ix.byName[alias] end
-    end
-    if not list then
-        local itemID = trainerItemID(i)
-        local rec = itemID and onlyOne(ix.byItem[itemID])
-        return rec and { rec } or nil
-    end
-    if #list > 1 then
-        local itemID = trainerItemID(i)
-        if itemID then
-            local matched = {}
-            for _, rec in ipairs(list) do
-                if rec.i == itemID then matched[#matched + 1] = rec end
+local function trainerServiceIDs(i)
+    local spellID, itemID
+    if C_TooltipInfo and C_TooltipInfo.GetTrainerService then
+        local ok, data = pcall(C_TooltipInfo.GetTrainerService, i)
+        if ok and type(data) == "table" and type(data.id) == "number" then
+            local spellType = (Enum and Enum.TooltipDataType and Enum.TooltipDataType.Spell) or 1
+            local itemType = (Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item) or 0
+            if data.type == spellType then
+                spellID = data.id
+            elseif data.type == itemType then
+                itemID = data.id
             end
-            if #matched > 0 then return matched end
         end
     end
+    if not itemID and GetTrainerServiceItemLink then
+        local link = GetTrainerServiceItemLink(i)
+        itemID = link and tonumber(link:match("item:(%d+)"))
+    end
+    return spellID, itemID
+end
+
+local function lookupLocalName(prof, name, localNamesCache)
+    local lx = localNamesCache[prof]
+    if not lx then
+        lx = buildLocalNames(prof)
+        localNamesCache[prof] = lx
+    end
+    return lx.exact[name] or lx.lower[name:lower()]
+end
+
+local function trainerMatches(prof, name, spellID, itemID, localNamesCache)
+    local ix = Scan.Index(prof)
+
+    -- 1. Crafting spell ID (exact, locale-independent)
+    if spellID and ix.bySpell[spellID] then
+        return { ix.bySpell[spellID] }
+    end
+
+    -- 2. Unambiguous item ID (exact, locale-independent)
+    if itemID then
+        local rec = onlyOne(ix.byItem[itemID])
+        if rec then return { rec } end
+    end
+
+    if not name or name == "" then return nil end
+
+    -- 3. Localized client spell/item name (non-item enchants & multi-recipe items)
+    local list = lookupLocalName(prof, name, localNamesCache)
+
+    -- 4. Static English name & TrainerData alias fallback
+    if not list then
+        local lower = name:lower()
+        list = ix.byName[lower]
+        if not list then
+            local alias = trainerAlias(prof, lower)
+            if alias then list = ix.byName[alias] end
+        end
+    end
+
+    if not list then return nil end
+
+    -- Narrow by itemID when present (essential when ix.byItem[itemID] had multiple recipes)
+    if itemID then
+        local matched = {}
+        for _, rec in ipairs(list) do
+            if rec.i == itemID then matched[#matched + 1] = rec end
+        end
+        if #matched > 0 then return matched end
+        if ix.byItem[itemID] then return nil end
+    end
+
     return list
 end
 
 local lastTrainerCount
 function Scan.Trainer()
-    if not (GetNumTrainerServices and GetTrainerServiceSkillReq) then return end
+    if not GetNumTrainerServices then return end
     local n = GetNumTrainerServices() or 0
     local updated = 0
     local touched = {}
+    local localNamesCache = {}
+    local globalIdx
     for i = 1, n do
-        local name = GetTrainerServiceInfo(i)
-        local skillName, skillRank = GetTrainerServiceSkillReq(i)
+        local name = GetTrainerServiceInfo and GetTrainerServiceInfo(i)
+        local skillName, skillRank
+        if GetTrainerServiceSkillReq then
+            skillName, skillRank = GetTrainerServiceSkillReq(i)
+        end
+        local spellID, itemID = trainerServiceIDs(i)
         local prof = skillName and ns.ProfKey(skillName)
-        if prof and name then
-            local recs = trainerMatches(prof, i, name)
-            if recs then
-                ns.db.trainer[prof] = ns.db.trainer[prof] or {}
-                local skill = skillRank or 0
-                local cost = GetTrainerServiceCost and GetTrainerServiceCost(i) or nil
-                for _, rec in ipairs(recs) do
-                    ns.db.trainer[prof][ns.RecipeKey(rec)] = {
-                        skill = skill,
-                        cost = cost,
-                    }
-                end
-                touched[prof] = true
-                updated = updated + 1
+        if not prof and GetTrainerServiceSkillLine then
+            local skillLine = GetTrainerServiceSkillLine(i)
+            prof = skillLine and ns.ProfKey(skillLine)
+        end
+        local recs
+        if prof then
+            recs = trainerMatches(prof, name, spellID, itemID, localNamesCache)
+        elseif spellID or itemID then
+            globalIdx = globalIdx or buildGlobalIndex()
+            local hit = (spellID and globalIdx.bySpell[spellID])
+                or (itemID and globalIdx.byItem[itemID])
+            if hit then
+                prof = hit.prof
+                recs = { hit.rec }
             end
+        end
+        if prof and recs then
+            ns.db.trainer[prof] = ns.db.trainer[prof] or {}
+            local skill = skillRank or 0
+            local cost = GetTrainerServiceCost and GetTrainerServiceCost(i) or nil
+            for _, rec in ipairs(recs) do
+                ns.db.trainer[prof][ns.RecipeKey(rec)] = {
+                    skill = skill,
+                    cost = cost,
+                }
+            end
+            touched[prof] = true
+            updated = updated + 1
         end
     end
     if updated > 0 and updated ~= lastTrainerCount then

@@ -119,17 +119,40 @@ local function migrateRecipeKeys(rootTbl)
     end
 end
 
--- Profession key from a skill line id or an (English) profession name.
+local function nameMatches(a, b)
+    return type(a) == "string" and a ~= "" and (a == b or a:lower() == b:lower())
+end
+
+-- Profession key from a skill line id or an English/localized profession name.
 function ns.ProfKey(lineOrName)
     if type(lineOrName) == "number" then
         for key, line in pairs(ns.Data.skillLines) do
             if line == lineOrName then return key end
         end
-    elseif type(lineOrName) == "string" then
-        local n = lineOrName:lower():gsub("[%s%-]", "")
+    elseif type(lineOrName) == "string" and lineOrName ~= "" then
+        local lower = lineOrName:lower()
+        local n = lower:gsub("[%s%-]", "")
         if ns.Data.recipes[n] then return n end
         for key, name in pairs(ns.PROF_NAMES) do
-            if name:lower() == lineOrName:lower() then return key end
+            if name:lower() == lower then return key end
+        end
+        local getDisplay = C_TradeSkillUI and C_TradeSkillUI.GetTradeSkillDisplayName
+        if getDisplay then
+            for key, line in pairs(ns.Data.skillLines) do
+                local ok, display = pcall(getDisplay, line)
+                if ok and nameMatches(display, lineOrName) then return key end
+            end
+        end
+        if GetProfessions and GetProfessionInfo then
+            for _, idx in pairs({ GetProfessions() }) do
+                if idx then
+                    local name, _, _, _, _, _, line = GetProfessionInfo(idx)
+                    if line and nameMatches(name, lineOrName) then
+                        local key = ns.ProfKey(line)
+                        if key then return key end
+                    end
+                end
+            end
         end
     end
 end

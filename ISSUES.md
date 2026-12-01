@@ -75,7 +75,7 @@ Pick one item at a time on a fresh branch, add a failing test to `Tools/dev/test
   - Options: invalidate tiers per item (only when the newer scan actually saw that item), treat unknown quantity as a conservative cap, and/or flag those reagents in Step 3 as "supply unknown".
   - **Done when:** Unit tests cover (a) a browse scan not touching an item keeps its captured tiers, and (b) a flat price with unknown quantity is flagged/capped instead of treated as infinite.
 
-- [ ] **#38 Trainer scan & profession detection assume an English client** (`Core.lua`, `Scan.lua`, `Planner.lua`)
+- [x] **#38 Trainer scan & profession detection assume an English client** (`Core.lua`, `Scan.lua`, `Planner.lua`)
   - `ns.ProfKey(name)` only matches English profession names. `Scan.Trainer` calls it on `GetTrainerServiceSkillReq`'s (localized) skill name, so on non-English clients trainer learn levels/costs are likely never recorded, silently. Shipped `TrainerData` and `Scan.Index().byName` matching are also by English recipe name.
   - Unverified on a non-English client. Resolve trainer profession via skill line / the open trainer's profession rather than its name where possible, and prefer item/spell IDs over names for recipe matching.
   - **Done when:** Unit test with a localized trainer skill name (e.g. `"Schneiderei"`) still records trainer data for tailoring.

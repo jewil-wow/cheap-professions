@@ -126,8 +126,12 @@ local mockSellPrice = {}
 local mockItemName = {}
 local mockAucPrice, mockAucAge, mockAucQty, mockVendor = {}, {}, {}, {}
 local mockTrainerServices = {}
-local mockTradeSkill = { prof = nil, linked = false, recipes = {} }
+local mockTradeSkill = { prof = nil, profID = nil, linked = false, recipes = {} }
 local mockCharProfs = {}
+local mockSkillLines = {}
+local mockDisplayNames = {}
+local mockSpellName = {}
+local mockTrainerTooltips = {}
 local prints = {}
 local mockTooltip = { lines = {}, itemID = nil, shown = false }
 local mockShoppingLists = {}
@@ -166,13 +170,29 @@ C_Item = {
     RequestLoadItemDataByID = noop,
 }
 
+Enum = {
+    TooltipDataType = {
+        Item = 0,
+        Spell = 1,
+    },
+}
+
+C_TooltipInfo = {
+    GetTrainerService = function(i) return mockTrainerTooltips[i] end,
+}
+
+C_Spell = {
+    GetSpellName = function(id) return mockSpellName[id] end,
+}
+
 C_TradeSkillUI = {
     IsTradeSkillLinked = function() return mockTradeSkill.linked end,
     IsNPCCrafting = function() return false end,
     IsTradeSkillGuild = function() return false end,
+    GetTradeSkillDisplayName = function(line) return mockDisplayNames[line] end,
     GetBaseProfessionInfo = function()
-        if not mockTradeSkill.prof then return nil end
-        return { professionName = mockTradeSkill.prof }
+        if not mockTradeSkill.prof and not mockTradeSkill.profID then return nil end
+        return { professionID = mockTradeSkill.profID, professionName = mockTradeSkill.prof }
     end,
     GetAllRecipeIDs = function()
         local ids = {}
@@ -203,10 +223,17 @@ function GetProfessionInfo(idx)
     if not p then return end
     return p.name, nil, p.rank, p.maxRank, nil, nil, p.line
 end
+function GetNumSkillLines() return #mockSkillLines end
+function GetSkillLineInfo(i)
+    local s = mockSkillLines[i]
+    if not s then return end
+    return s.name, s.isHeader or false, true, s.rank or 0, 0, 0, s.maxRank or 0
+end
 
 function GetNumTrainerServices() return #mockTrainerServices end
 function GetTrainerServiceInfo(i) local s = mockTrainerServices[i] return s and s.name end
 function GetTrainerServiceSkillReq(i) local s = mockTrainerServices[i] return s and s.skill, s and s.rank end
+function GetTrainerServiceSkillLine(i) local s = mockTrainerServices[i] return s and s.skillLine end
 function GetTrainerServiceCost(i) local s = mockTrainerServices[i] return s and s.cost end
 function GetTrainerServiceItemLink(i) local s = mockTrainerServices[i] return s and s.link end
 
@@ -331,8 +358,12 @@ local function resetEnv()
     mockBags, mockSellPrice, mockItemName = {}, {}, {}
     mockAucPrice, mockAucAge, mockAucQty, mockVendor = {}, {}, {}, {}
     mockTrainerServices = {}
-    mockTradeSkill = { prof = nil, linked = false, recipes = {} }
+    mockTradeSkill = { prof = nil, profID = nil, linked = false, recipes = {} }
     mockCharProfs = {}
+    mockSkillLines = {}
+    mockDisplayNames = {}
+    mockSpellName = {}
+    mockTrainerTooltips = {}
     prints = {}
     mockTooltip = { lines = {}, itemID = nil, shown = false }
     mockShoppingLists = {}
@@ -3698,6 +3729,229 @@ test("issue #37: unknownSupply is separated from thin, sorts first, enforces unk
         local plan2 = assert(ns.Planner.Build("test_unknown_sort", 1, 3))
         eq(#plan2.gaps, 1, "unknownQtyCap=1 stops after 1 unit instead of assuming infinite supply")
     end)
+end)
+
+-- =========================================================================
+-- Issue #38: Localized trainer scan & profession detection
+-- =========================================================================
+test("issue #38: Scan.Trainer records tailoring trainer data with localized skill name (Schneiderei)", function()
+    local bag = assert(findRecipe("tailoring", "Linen Bag"))
+    mockDisplayNames[197] = "Schneiderei"
+    mockTrainerServices = {
+        {
+            name = "Leinentasche",
+            skill = "Schneiderei",
+            rank = 45,
+            cost = 150,
+            link = "|Hitem:" .. bag.i .. "|h[Leinentasche]|h",
+        },
+    }
+    ns.Scan.Trainer()
+
+    local info = ns.db.trainer.tailoring and ns.db.trainer.tailoring[ns.RecipeKey(bag)]
+    ok(info, "localized tailoring service recorded in ns.db.trainer.tailoring")
+    eq(info.skill, 45, "learn level recorded")
+    eq(info.cost, 150, "trainer cost recorded")
+    local learn, exact = ns.Planner.LearnLevel("tailoring", bag)
+    eq(learn, 45, "LearnLevel uses scanned localized trainer skill")
+    eq(exact, true, "learn level marked exact")
+
+    -- Also works when GetTradeSkillDisplayName is unavailable but GetProfessionInfo provides the mapping
+    ns.db.trainer.tailoring = {}
+    mockDisplayNames = {}
+    mockCharProfs = { { name = "Schneiderei", rank = 20, maxRank = 75, line = 197 } }
+    ns.Scan.Trainer()
+    local info2 = ns.db.trainer.tailoring and ns.db.trainer.tailoring[ns.RecipeKey(bag)]
+    ok(info2, "localized tailoring service recorded via GetProfessionInfo mapping")
+    eq(info2.skill, 45, "learn level recorded via GetProfessionInfo")
+    eq(info2.cost, 150, "trainer cost recorded via GetProfessionInfo")
+end)
+
+test("issue #38: Scan.Trainer records non-item Enchanting recipes on a localized client via spell name", function()
+    local ench = assert(findRecipe("enchanting", "Enchant Chest - Inferior Stamina"))
+    eq(ench.i, nil, "enchanting recipe has no output item (no trainer item link)")
+    ok(ench.sp, "enchanting recipe has a crafting spell ID")
+
+    mockDisplayNames[333] = "Verzauberkunst"
+    mockSpellName[ench.sp] = "Brust - Schwache Ausdauer"
+    mockTrainerServices = {
+        {
+            name = "Brust - Schwache Ausdauer",
+            skill = "Verzauberkunst",
+            rank = 15,
+            cost = 250,
+        },
+    }
+    ns.Scan.Trainer()
+
+    local info = ns.db.trainer.enchanting and ns.db.trainer.enchanting[ns.RecipeKey(ench)]
+    ok(info, "localized non-item enchant recorded in ns.db.trainer.enchanting")
+    eq(info.skill, 15, "enchant learn level recorded")
+    eq(info.cost, 250, "enchant trainer fee recorded")
+end)
+
+test("issue #38: Scan.Trainer resolves unambiguous item link even without localized profession API, and ignores ambiguous items", function()
+    local bag = assert(findRecipe("tailoring", "Linen Bag"))
+    -- Neither GetTradeSkillDisplayName nor GetProfessions knows "Schneiderei" (e.g. unlearned profession)
+    mockDisplayNames = {}
+    mockCharProfs = {}
+    mockTrainerServices = {
+        -- Item 4238 (Linen Bag) uniquely belongs to tailoring across all professions
+        {
+            name = "Leinentasche",
+            skill = "Schneiderei",
+            rank = 5,
+            cost = 100,
+            link = "|Hitem:" .. bag.i .. "|h[Leinentasche]|h",
+        },
+    }
+    ns.Scan.Trainer()
+
+    local info = ns.db.trainer.tailoring and ns.db.trainer.tailoring[ns.RecipeKey(bag)]
+    ok(info, "unambiguous item link resolves profession and recipe without localized profession API")
+    eq(info.skill, 5, "learn level recorded")
+    eq(info.cost, 100, "cost recorded")
+
+    -- Separate trainer visit: item 18258 (Gordok Ogre Suit) is shared by tailoring and leatherworking -> must NOT guess
+    mockTrainerServices = {
+        {
+            name = "Ogeranzug der Gordok",
+            skill = "Unbekannt",
+            rank = 275,
+            cost = 999,
+            link = "|Hitem:18258|h[Ogeranzug der Gordok]|h",
+        },
+    }
+    ns.Scan.Trainer()
+
+    local suitTailor = assert(findRecipeByItem("tailoring", 18258))
+    local suitLW = assert(findRecipeByItem("leatherworking", 18258))
+    eq(ns.db.trainer.tailoring and ns.db.trainer.tailoring[ns.RecipeKey(suitTailor)], nil,
+        "cross-profession ambiguous item not guessed for tailoring")
+    eq(ns.db.trainer.leatherworking and ns.db.trainer.leatherworking[ns.RecipeKey(suitLW)], nil,
+        "cross-profession ambiguous item not guessed for leatherworking")
+end)
+
+test("issue #38: ProfKey, CharSkill (SkillLine fallback), and TradeSkill resolve localized profession names", function()
+    mockDisplayNames[197] = "Schneiderei"
+    mockDisplayNames[171] = "Alchemie"
+    eq(ns.ProfKey("Schneiderei"), "tailoring", "localized German display name resolves to tailoring")
+    eq(ns.ProfKey("schneiderei"), "tailoring", "lowercase localized display name resolves to tailoring")
+
+    -- Non-ASCII UTF-8 localized name (Cyrillic)
+    mockDisplayNames[164] = "Кузнечное дело"
+    eq(ns.ProfKey("Кузнечное дело"), "blacksmithing", "UTF-8 localized display name resolves to blacksmithing")
+
+    -- Classic GetNumSkillLines / GetSkillLineInfo fallback (returns only localized name, no line ID)
+    mockCharProfs = {}
+    mockSkillLines = {
+        { name = "Berufe", isHeader = true },
+        { name = "Alchemie", isHeader = false, rank = 110, maxRank = 150 },
+    }
+    local rank, maxRank = ns.CharSkill("alchemy")
+    eq(rank, 110, "CharSkill SkillLine fallback reads localized rank")
+    eq(maxRank, 150, "CharSkill SkillLine fallback reads localized maxRank")
+
+    -- TradeSkill window with localized professionName (no professionID)
+    local bolt = assert(findRecipe("tailoring", "Bolt of Linen Cloth"))
+    mockTradeSkill = {
+        prof = "Schneiderei",
+        linked = false,
+        recipes = {
+            [bolt.sp] = { name = "Leinenstoffballen", item = bolt.i, learned = true, yield = 1 },
+        },
+    }
+    ns.Scan.TradeSkill()
+    eq(ns.cdb.known.tailoring and ns.cdb.known.tailoring[ns.RecipeKey(bolt)], true,
+        "Scan.TradeSkill records known recipe when professionName is localized")
+end)
+
+test("issue #38: Scan.Trainer uses C_TooltipInfo.GetTrainerService spell/item IDs and falls through on wrapper teach-spell IDs", function()
+    local ench1 = assert(findRecipe("enchanting", "Enchant Chest - Inferior Stamina"))
+    local ench2 = assert(findRecipe("enchanting", "Enchant Bracer - Minor Stamina"))
+    local bag = assert(findRecipe("tailoring", "Linen Bag"))
+    local bolt = assert(findRecipe("tailoring", "Bolt of Linen Cloth"))
+    local fireToEarth = assert(findRecipeByBook("alchemy", 13483))
+    local lifeToEarth = assert(findRecipeByBook("alchemy", 13488))
+
+    -- (a) Direct crafting spell ID via C_TooltipInfo resolves both profession and recipe even with
+    --     no GetTradeSkillDisplayName, no GetTrainerServiceItemLink, and no C_Spell.GetSpellName
+    mockDisplayNames = {}
+    mockCharProfs = {}
+    mockSpellName = {}
+    mockTrainerServices = {
+        { name = "Brust - Schwache Ausdauer", skill = "Verzauberkunst", rank = 15, cost = 300 },
+        { name = "Leinentasche", skill = "Schneiderei", rank = 5, cost = 120 },
+    }
+    mockTrainerTooltips = {
+        [1] = { type = Enum.TooltipDataType.Spell, id = ench1.sp },
+        [2] = { type = Enum.TooltipDataType.Item, id = bag.i },
+    }
+    ns.Scan.Trainer()
+
+    local infoEnch1 = ns.db.trainer.enchanting and ns.db.trainer.enchanting[ns.RecipeKey(ench1)]
+    ok(infoEnch1, "direct crafting spell ID via C_TooltipInfo recorded enchant without display/spell names")
+    eq(infoEnch1.skill, 15, "direct spell ID skill")
+    eq(infoEnch1.cost, 300, "direct spell ID cost")
+
+    local infoBag = ns.db.trainer.tailoring and ns.db.trainer.tailoring[ns.RecipeKey(bag)]
+    ok(infoBag, "item ID via C_TooltipInfo recorded item recipe without item link")
+    eq(infoBag.skill, 5, "C_TooltipInfo item ID skill")
+    eq(infoBag.cost, 120, "C_TooltipInfo item ID cost")
+
+    -- (b) Unknown wrapper teach-spell IDs in C_TooltipInfo must fall through cleanly to:
+    --     (1) GetTrainerServiceItemLink, (2) localized C_Spell.GetSpellName, and
+    --     (3) ambiguous itemID narrowed by localized spell name
+    mockDisplayNames = { [333] = "Verzauberkunst", [171] = "Alchemie" }
+    mockSpellName = {
+        [ench2.sp] = "Armschiene - Schwache Ausdauer",
+        [fireToEarth.sp] = "Transmutieren: Feuer zu Erde",
+        [lifeToEarth.sp] = "Transmutieren: Leben zu Erde",
+    }
+    mockTrainerServices = {
+        {
+            name = "Leinenstoffballen",
+            skill = "Schneiderei",
+            rank = 1,
+            cost = 50,
+            link = "|Hitem:" .. bolt.i .. "|h[Leinenstoffballen]|h",
+        },
+        {
+            name = "Armschiene - Schwache Ausdauer",
+            skill = "Verzauberkunst",
+            rank = 50,
+            cost = 400,
+        },
+        {
+            name = "Transmutieren: Feuer zu Erde",
+            skill = "Alchemie",
+            rank = 275,
+            cost = 5000,
+            link = "|Hitem:7076|h[Essenz der Erde]|h",
+        },
+    }
+    mockTrainerTooltips = {
+        [1] = { type = Enum.TooltipDataType.Spell, id = 9998881 }, -- unknown wrapper teach spell
+        [2] = { type = Enum.TooltipDataType.Spell, id = 9998882 }, -- unknown wrapper teach spell
+        [3] = { type = Enum.TooltipDataType.Spell, id = 9998883 }, -- unknown wrapper teach spell
+    }
+    ns.Scan.Trainer()
+
+    local infoBolt = ns.db.trainer.tailoring and ns.db.trainer.tailoring[ns.RecipeKey(bolt)]
+    ok(infoBolt, "wrapper teach-spell ID fell through to GetTrainerServiceItemLink")
+    eq(infoBolt.skill, 1, "bolt learn level")
+    eq(infoBolt.cost, 50, "bolt trainer cost")
+
+    local infoEnch2 = ns.db.trainer.enchanting and ns.db.trainer.enchanting[ns.RecipeKey(ench2)]
+    ok(infoEnch2, "wrapper teach-spell ID fell through to localized C_Spell.GetSpellName")
+    eq(infoEnch2.skill, 50, "ench2 learn level")
+    eq(infoEnch2.cost, 400, "ench2 trainer cost")
+
+    local infoFire = ns.db.trainer.alchemy and ns.db.trainer.alchemy[ns.RecipeKey(fireToEarth)]
+    ok(infoFire, "ambiguous itemID 7076 narrowed cleanly via localized spell name")
+    eq(infoFire.skill, 275, "Fire->Earth skill")
+    eq(infoFire.cost, 5000, "Fire->Earth cost")
+    eq(ns.db.trainer.alchemy[ns.RecipeKey(lifeToEarth)], nil, "Life->Earth not overwritten by Fire->Earth")
 end)
 
 -- Summary ------------------------------------------------------------------
